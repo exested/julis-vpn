@@ -42,6 +42,8 @@ def settings():
     data = json.loads(SETTINGS.read_text())
     if not isinstance(data, dict):
         raise ValueError("settings.json должен содержать объект JSON.")
+    if type(data.get("kill_switch", False)) is not bool:
+        raise ValueError("Для kill_switch укажи true или false.")
     provider = data.get("provider")
     if not isinstance(provider, dict) or provider.get("type") not in ("happ", "socks5"):
         raise ValueError("В provider.type укажи happ или socks5.")
@@ -144,9 +146,9 @@ def save(path, data):
     os.replace(f.name, path)
 
 
-def requested_stop(*_):
+def requested_stop(signum, *_):
     global interrupted
-    interrupted = True
+    interrupted = signum
 
 
 def checkpoint():
@@ -332,15 +334,17 @@ def local_happ():
     ):
         raise RuntimeError("Установленная версия Happ использует другой формат настроек.")
     old_socks, _ = happ_ports(p)
-    save(
-        STATE,
-        {
-            "keys": keys,
-            "running": happ_running(),
-            "connected": socks(old_socks),
-            "happ_tun": happ_tun(),
-        },
-    )
+    # Единственный снимок до первого запуска, в том числе при переподключении.
+    if not STATE.exists():
+        save(
+            STATE,
+            {
+                "keys": keys,
+                "running": happ_running(),
+                "connected": socks(old_socks),
+                "happ_tun": happ_tun(),
+            },
+        )
     quit_happ()
     checkpoint()
     # Новые локальные порты не пересекаются со старым ядром и его закрывающимися соединениями.
@@ -406,7 +410,9 @@ def corporate_interface(private):
         if re.fullmatch(r"(utun|ppp|ipsec)\d+", interface):
             details = output(["/sbin/ifconfig", interface])
             if "inet 172.16.0.1 " not in details and "inet 169.254.10.2 " not in details:
-                return interface
+                dns = ipaddress.ip_address(private["dns"])
+                if any(n.prefixlen > 1 and dns in n for n in networks_on(interface, "inet")):
+                    return interface
     except (OSError, sp.SubprocessError):
         pass
     return None
@@ -434,6 +440,10 @@ def corp_dns_ok(interface, private):
 
 
 def physical_uplink():
+    return uplink_details()[0]
+
+
+def uplink_details():
     # После отключения TUN Happ сохраняется и при подключённом OpenVPN.
     routes = output(["/usr/sbin/netstat", "-nr", "-f", "inet"])
     for line in routes.splitlines():
@@ -442,8 +452,9 @@ def physical_uplink():
             continue
         interface = fields[3]
         info = output(["/sbin/ifconfig", interface])
-        if "status: active" in info and re.search(r"^\s*inet ", info, re.M):
-            return interface
+        address = re.search(r"^\s*inet (\S+) ", info, re.M)
+        if "status: active" in info and address and not address.group(1).startswith("169.254."):
+            return interface, fields[1], address.group(1)
     raise RuntimeError(
         "У macOS нет активного интерфейса Wi-Fi или Ethernet с маршрутом по умолчанию."
     )
@@ -584,8 +595,244 @@ def runtime_config(config, local_port, private_port, password, rules_path, boots
     }
 
 
+# Этот же изолированный код используется для аварийной разблокировки.
+PF_CODE = r"""
+import fcntl, ipaddress, json, os, re, secrets, socket, subprocess, sys, tempfile
+
+ANCHOR = "com.apple/000.julis-vpn"
+PFSTATE = "/var/run/julis-vpn.pf"
+LABEL = "julis-lock"
+
+
+def pf(*args, rules=None):
+    result = subprocess.run(
+        ["/sbin/pfctl", *args],
+        input=rules,
+        text=True,
+        capture_output=True,
+        timeout=8,
+        env={"LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+    )
+    if result.returncode:
+        raise RuntimeError("pfctl: " + result.stderr.strip().split("\n")[-1])
+    return result.stdout + result.stderr
+
+
+def firewall_rules(peers, tunnels, gid, gateway, dns_probe=None):
+    gateway = ipaddress.IPv4Address(gateway)
+    addresses = set()
+    for value in peers:
+        ip = ipaddress.ip_address(value)
+        if not ip.is_global or "%" in str(ip) or ip.is_multicast:
+            raise ValueError("Недопустимый IP транспорта.")
+        addresses.add(str(ip))
+    if not addresses or len(addresses) > 128 or not 1 <= gid < 2**31:
+        raise ValueError("Проверь список узлов VPN.")
+    # Отметка разрешает продолжить обработку остальными системными правилами.
+    allow = "no state tag JULIS_OK"
+    rules = [f"pass out on lo0 all flags any {allow}"]
+    for name in sorted(set(tunnels)):
+        if not re.fullmatch(r"(?:utun|ppp|ipsec)[0-9]{1,5}", name):
+            raise ValueError("Недопустимый интерфейс VPN.")
+        rules.append(f"pass out on {name} all flags any {allow}")
+    if dns_probe:
+        name, server = dns_probe
+        if not re.fullmatch(r"(?:utun|ppp|ipsec)[0-9]{1,5}", name):
+            raise ValueError("Недопустимый интерфейс DNS.")
+        server = ipaddress.IPv4Address(server)
+        rules.append(f"pass out on {name} inet proto {{ tcp udp }} to {server} port 53 flags any {allow}")
+    hosts = ", ".join(sorted(addresses))
+    rules.extend(
+        [
+            f"pass out inet proto udp from any port 68 to any port 67 {allow}",
+            f"pass out inet6 proto udp from any port 546 to any port 547 {allow}",
+            f"pass out inet6 proto icmp6 all icmp6-type {{ routersol neighbrsol neighbradv }} {allow}",
+            "block drop out quick proto { tcp udp } to any port { 53 853 } ! tagged JULIS_OK",
+            f"pass out proto {{ tcp udp }} to {{ {hosts} }} flags any {allow}",
+            # Только сокеты основного sing-box, которому назначена отдельная группа.
+            f"pass out proto {{ tcp udp }} all user 0 group {gid} flags any {allow}",
+            f'block drop out quick inet proto udp to {gateway} port 9 ! tagged JULIS_OK label "julis-probe"',
+            f'block drop out quick all ! tagged JULIS_OK label "{LABEL}"',
+        ]
+    )
+    return "\n".join(rules) + "\n"
+
+
+def drop_old_states(peers):
+    # Состояния уже работающего PF обходят новые правила. Не очищаем всю таблицу.
+    local = set()
+    physical = False
+    for line in subprocess.check_output(["/sbin/ifconfig", "-a"], text=True).splitlines():
+        if line and not line[0].isspace():
+            physical = bool(re.match(r"(?:en|bridge|anpi)\d+:", line))
+        match = re.match(r"\s*inet6?\s+([^%\s]+)", line)
+        if physical and match:
+            local.add(ipaddress.ip_address(match[1]))
+    pairs = old_pairs(local, peers)
+    for src, dst in pairs:
+        pf("-k", src, "-k", dst)
+    if pairs and pairs.intersection(old_pairs(local, peers)):
+        raise RuntimeError("PF сохранил старые прямые соединения.")
+
+
+def old_pairs(local, peers):
+    def endpoint(text):
+        if text.endswith("]"):
+            return ipaddress.ip_address(text.rsplit("[", 1)[0].split("%")[0])
+        return ipaddress.ip_address(text.rsplit(":", 1)[0].strip("[]").split("%")[0])
+
+    pairs = set()
+    for row in pf("-ss").splitlines():
+        match = re.search(r"\b(?:tcp|udp)\s+(\S+)(?:\s+\(([^()]+)\))?\s+->\s+(\S+)", row)
+        if not match:
+            continue
+        try:
+            src = endpoint(match[1])
+            if src not in local and match[2]:
+                src = endpoint(match[2])
+            dst = endpoint(match[3])
+        except ValueError:
+            continue
+        dns = re.search(r"(?:\[|:)(?:53|853)\]?$", match[3])
+        if src in local and not dst.is_multicast and not dst.is_loopback and (dns or str(dst) not in peers):
+            pairs.add((str(src), str(dst)))
+    return pairs
+
+
+def release_pf(record):
+    record.seek(0)
+    uid, token = record.read().split()
+    if uid != os.environ["SUDO_UID"] or not token.isdecimal():
+        raise RuntimeError("Эта блокировка не принадлежит текущему пользователю.")
+    if has_anchor():
+        pf("-a", ANCHOR, "-F", "rules")
+    try:
+        pf("-X", token)
+    except RuntimeError:
+        if re.search(r"\b" + token + r"\b", pf("-s", "References")):
+            raise
+    os.unlink(PFSTATE)
+    record.close()
+
+
+def unlock_pf():
+    with open(PFSTATE, "r") as record:
+        fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        release_pf(record)
+
+
+def blocked_packets():
+    for line in pf("-a", ANCHOR, "-s", "labels").splitlines():
+        parts = line.split()
+        if len(parts) > 6 and parts[0] == "julis-probe":
+            return int(parts[6])
+    raise RuntimeError("Счётчик Kill Switch не найден.")
+
+
+class ProbeFailed(RuntimeError):
+    pass
+
+
+def probe_pf(gateway):
+    # Пустая датаграмма на discard локального шлюза должна увеличить счётчик блокировок.
+    before = blocked_packets()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.sendto(b"", (str(ipaddress.IPv4Address(gateway)), 9))
+        except OSError:
+            pass
+    if blocked_packets() <= before:
+        raise ProbeFailed("PF не подтвердил блокировку прямого трафика.")
+
+
+def has_anchor():
+    return ANCHOR.split("/")[-1] in pf("-a", "com.apple", "-s", "Anchors")
+
+
+def acquire_pf():
+    # До загрузки правил публикуем полностью записанный файл, без замены чужого.
+    fd, path = tempfile.mkstemp(dir=os.path.dirname(PFSTATE))
+    record = os.fdopen(fd, "w+")
+    token = None
+    try:
+        fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        text = pf("-E")
+        token = re.search(r"Token\s*:\s*([0-9]+)", text, re.I)
+        if not token:
+            raise RuntimeError("PF не вернул токен включения.")
+        record.write(os.environ["SUDO_UID"] + " " + token[1] + "\n")
+        record.flush()
+        os.link(path, PFSTATE)
+        return record
+    except BaseException:
+        record.close()
+        if token:
+            pf("-X", token[1])
+        raise
+    finally:
+        os.unlink(path)
+
+
+class Guard:
+    def __init__(self):
+        self.record = None
+        self.gid = 100000000 + secrets.randbelow(900000000)
+        self.rules = None
+        self.peers = []
+        self.gateway = None
+
+    def apply(self, directory):
+        with open(os.path.join(directory, "transport.json")) as f:
+            peers = json.load(f)
+        with open(os.path.join(directory, "guard.json")) as f:
+            options = json.load(f)
+        rules = firewall_rules(peers, options["tunnels"], self.gid, options["gateway"], options.get("dns_probe"))
+        if not re.search(r'^anchor "com\.apple/\*"', pf("-sr"), re.M):
+            raise RuntimeError("Нет системной точки подключения PF com.apple/*.")
+        first = self.record is None
+        if first:
+            pf("-n", "-a", ANCHOR, "-f", "-", rules=rules)
+            if has_anchor():
+                raise RuntimeError("Уже есть блокировка julis-vpn.")
+            self.record = acquire_pf()
+        try:
+            missing = first or not has_anchor() or LABEL not in pf("-a", ANCHOR, "-sr")
+            if missing or rules != self.rules:
+                pf("-a", ANCHOR, "-f", "-", rules=rules)
+                self.rules = rules
+            self.check()
+            if missing or not options["tunnels"] or self.peers != peers or self.gateway != options["gateway"]:
+                drop_old_states(peers)
+                probe_pf(options["gateway"])
+            self.gateway = options["gateway"]
+            self.peers = peers
+        except BaseException:
+            if first:
+                self.release()
+            raise
+
+    def isolate(self):
+        if self.record:
+            rules = firewall_rules(self.peers, [], self.gid, self.gateway)
+            if rules != self.rules:
+                pf("-a", ANCHOR, "-f", "-", rules=rules)
+                self.rules = rules
+
+    def check(self):
+        if "Status: Enabled" not in pf("-s", "info") or LABEL not in pf("-a", ANCHOR, "-sr"):
+            raise RuntimeError("Системный фильтр Kill Switch не активен.")
+
+    def release(self):
+        if self.record:
+            release_pf(self.record)
+            self.record = None
+"""
+PF_STATE = Path("/var/run/julis-vpn.pf")
+
 # Оба дочерних процесса завершаются и при аварийном закрытии основного скрипта.
-WATCH = r"""
+WATCH = (
+    PF_CODE
+    + r"""
 import ipaddress, json, os, re, select, signal, subprocess, sys, uuid
 routes = []
 
@@ -648,59 +895,121 @@ def unpin_peers():
             r"^\s*interface:\s*"+re.escape(interface)+r"\s*$",current,re.M):
             subprocess.run(["/sbin/route","-n","delete",*args],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 privileged = sys.argv[1] == "--wait-for-start"
-if sys.argv[1] == "--wait-for-start":
+if privileged:
     del sys.argv[1]
-    os.write(1, b"R")
+    guard = Guard()
+    directory = os.path.dirname(sys.argv[-1])
+    # Только ответы протокола идут родителю. Логи дочерних процессов остаются в stderr.
+    control = os.dup(1)
     os.dup2(2, 1)
-    if os.read(0, 1) != b"S":
-        sys.exit(0)
-p = store = None
-def stop(*args):
+
+
+def update_guard():
+    try:
+        guard.apply(directory)
+    except ProbeFailed:
+        # Шлюз мог исчезнуть во время переподключения. Сохраняем помощник и правила.
+        os.write(control, b"F")
+        return
+    os.write(control, b"K")
+
+
+def stop(signum, *_):
+    # При Ctrl+C родитель сам передаст Q. При аварийном EOF фильтр остаётся.
+    if privileged and signum == signal.SIGINT:
+        return
     raise SystemExit(0)
-try:
-    for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
-        signal.signal(s, stop)
-    if privileged:
-        pin_peers(sys.argv[-1])
-    p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
-    while p.poll() is None:
-        if store is not None and store.poll() is not None:
-            raise RuntimeError("Закрылась временная сессия DNS macOS.")
-        if not select.select([0], [], [], 0.25)[0]:
-            continue
-        command = os.read(0, 1)
-        if not command:
-            break
-        if privileged and command in (b"D", b"B") and store is None:
-            if command == b"B":
-                direct_routes()
-            store = subprocess.Popen(["/usr/sbin/scutil"],stdin=subprocess.PIPE,text=True)
-            store.stdin.write('d.init\nd.add ServerAddresses * 172.16.0.2\n'
-                              'd.add SupplementalMatchDomains * ""\nd.add SearchOrder # 1\n'
-                              'd.add SupplementalMatchDomainsNoSearch # 1\n'
-                              f'add State:/Network/Service/{uuid.uuid4()}/DNS temporary\n')
-            store.stdin.flush()
-finally:
-    for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
-        signal.signal(s, signal.SIG_IGN)
-    if store is not None:
+
+
+def shutdown(child, timeout):
+    if child is None or child.poll() is not None:
+        return
+    if child.stdin is not None:
         try:
-            store.stdin.close()
+            child.stdin.close()
         except BrokenPipeError:
             pass
-        try: store.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            store.kill()
-            store.wait()
-    if p is not None and p.poll() is None:
-        p.terminate()
-        try: p.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-    unpin_peers()
-sys.exit(p.returncode)
+    else:
+        child.terminate()
+    try:
+        child.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+
+
+def run_child():
+    p = store = None
+    try:
+        if privileged:
+            pin_peers(sys.argv[-1])
+        group = guard.gid if privileged and guard.record else None
+        p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, group=group)
+        while p.poll() is None:
+            if store is not None and store.poll() is not None:
+                break
+            if not select.select([0], [], [], 0.25)[0]:
+                continue
+            command = os.read(0, 1)
+            if not command or (privileged and command in (b"P", b"Q")):
+                return command
+            if privileged and command == b"K":
+                update_guard()
+            if privileged and command in (b"D", b"B") and store is None:
+                if command == b"B":
+                    direct_routes()
+                store = subprocess.Popen(["/usr/sbin/scutil"],stdin=subprocess.PIPE,text=True)
+                store.stdin.write('d.init\nd.add ServerAddresses * 172.16.0.2\n'
+                                  'd.add SupplementalMatchDomains * ""\nd.add SearchOrder # 1\n'
+                                  'd.add SupplementalMatchDomainsNoSearch # 1\n'
+                                  f'add State:/Network/Service/{uuid.uuid4()}/DNS temporary\n')
+                store.stdin.flush()
+        return b"E" if privileged else p.returncode
+    finally:
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        shutdown(store, 2)
+        shutdown(p, 8)
+        unpin_peers()
+        if privileged:
+            guard.isolate()
+        routes.clear()
+        scoped.clear()
+        for sig in signals:
+            signal.signal(sig, stop)
+
+
+signals = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+for sig in signals:
+    signal.signal(sig, stop)
+if not privileged:
+    result = run_child()
+    sys.exit(result if isinstance(result, int) else 0)
+
+# Разрешён только повторный запуск той же команды с тем же путём конфига.
+# P подтверждается после снятия DNS, остановки TUN и удаления своих маршрутов.
+os.write(control, b"R")
+while True:
+    command = os.read(0, 1)
+    if not command:
+        break
+    if command == b"Q":
+        guard.release()
+        break
+    if command == b"K":
+        update_guard()
+    elif command == b"P":
+        os.write(control, b"P")
+    elif command == b"S":
+        result = run_child()
+        if result == b"Q":
+            guard.release()
+            break
+        if not result:
+            break
+        os.write(control, result)
 """
+)
 
 
 def launch(args, privileged=False):
@@ -732,8 +1041,6 @@ def authorize_tun(conf):
             process.terminate()
         close_child(process)
         raise
-    finally:
-        process.stdout.close()
 
 
 def close_child(p):
@@ -741,10 +1048,153 @@ def close_child(p):
         p.stdin.close()
     except BrokenPipeError:
         pass
-    p.wait(timeout=15)
+    try:
+        p.wait(timeout=15)
+    finally:
+        if p.stdout is not None:
+            p.stdout.close()
 
 
-def trace(expected_ip, port=None, process=None):
+class SupervisorLost(RuntimeError):
+    """Без запущенного помощника восстановить TUN без нового sudo невозможно."""
+
+
+def tun_command(process, command):
+    try:
+        process.stdin.write(command)
+        process.stdin.flush()
+    except OSError as exc:
+        raise SupervisorLost("Потеряна связь с помощником TUN.") from exc
+
+
+def tun_reply(process, timeout=0):
+    if process.poll() is not None:
+        raise SupervisorLost("Завершился помощник TUN.")
+    if not select.select([process.stdout], [], [], timeout)[0]:
+        return None
+    reply = os.read(process.stdout.fileno(), 1)
+    if not reply:
+        raise SupervisorLost("Закрыт канал помощника TUN.")
+    return reply
+
+
+def sync_guard(process, folder, tunnels, dns_probe=None):
+    gateway = uplink_details()[1]
+    names = sorted(t for t in tunnels if t)
+    save(folder / "guard.json", {"gateway": gateway, "tunnels": names, "dns_probe": dns_probe})
+    tun_command(process, b"K")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        checkpoint()
+        reply = tun_reply(process, 0.25)
+        if reply == b"F":
+            raise RuntimeError("PF не подтвердил блокировку прямого пакета.")
+        if reply == b"K":
+            process.guard_tunnels = names
+            process.guard_probe = dns_probe
+            return
+        if reply == b"E":
+            raise RuntimeError("sing-box завершился при настройке Kill Switch.")
+    raise SupervisorLost("Помощник не подтвердил Kill Switch.")
+
+
+def close_supervisor(process, enabled):
+    # Штатная остановка и откат неудачного первого запуска снимают фильтр.
+    # После аварии в работающем сеансе оставляем его до явной разблокировки.
+    if enabled and (
+        STOP.exists() or interrupted == signal.SIGINT or not getattr(process, "protected", False)
+    ):
+        try:
+            tun_command(process, b"Q")
+        except SupervisorLost:
+            pass
+    close_child(process)
+
+
+def unlock():
+    if PF_STATE.exists():
+        cmd = [
+            "/usr/bin/sudo",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            PF_CODE + "\nunlock_pf()",
+        ]
+        if sp.run(cmd).returncode or PF_STATE.exists():
+            raise RuntimeError("Не удалось снять Kill Switch. Повтори julis-vpn unlock.")
+        say("Kill Switch снят.")
+
+
+def pause_tun(process):
+    tun_command(process, b"P")
+    # E может прийти перед P, если sing-box уже завершился сам.
+    deadline = time.monotonic() + 16
+    while time.monotonic() < deadline:
+        checkpoint()
+        if tun_reply(process, 0.25) == b"P":
+            return
+    raise SupervisorLost("Не удалось дождаться остановки предыдущего TUN.")
+
+
+def delay(seconds):
+    end = time.monotonic() + seconds
+    while True:
+        checkpoint()
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.35, remaining))
+
+
+def wake_marker():
+    # Изменяется при выходе macOS из сна, включая короткий сон.
+    try:
+        return sp.check_output(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"], stderr=sp.DEVNULL, timeout=3
+        ).split(b"}")[0]
+    except (OSError, sp.SubprocessError):
+        return None
+
+
+def network_snapshot():
+    try:
+        interface, gateway, address = uplink_details()
+        # При переходе между двумя домашними сетями шлюз и адрес нередко совпадают.
+        # Не сохраняем имена сетей и не выводим их в журнал.
+        state = sp.run(
+            ["/usr/sbin/scutil"],
+            text=True,
+            capture_output=True,
+            timeout=3,
+            input=f"show State:/Network/Interface/{interface}/AirPort\n",
+        )
+        wifi = re.findall(r"^\s*(ProfileID|SSID)\s*:\s*(.+)$", state.stdout, re.M)
+        # Метка меняется и при повторном подключении к той же точке после сна.
+        joined = re.findall(r"^\s*AutoJoinTimestamp\s*:\s*(.+)$", state.stdout, re.M)
+        return interface, gateway, address, hash(tuple(sorted(wifi))), hash(tuple(joined))
+    except (RuntimeError, OSError, sp.SubprocessError):
+        return None
+
+
+def stable_network(process):
+    previous = None
+    consecutive = 0
+    while True:
+        checkpoint()
+        if process.poll() is not None:
+            raise SupervisorLost("Завершился помощник TUN.")
+        current = network_snapshot()
+        # Пять одинаковых снимков с промежутком в секунду дают минимум 4 с стабильности.
+        consecutive = consecutive + 1 if current == previous else 1
+        if current is not None and consecutive >= 5:
+            return current
+        previous = current
+        delay(1)
+
+
+def trace(expected_ip, port=None, process=None, timeout=32):
     domains = (
         ("www.cloudflare.com", "cloudflare.com")
         if port is None
@@ -756,16 +1206,14 @@ def trace(expected_ip, port=None, process=None):
         else ["--noproxy", "", "--socks5-hostname", f"127.0.0.1:{port}"]
     )
     errors = []
-    deadline = time.monotonic() + 32
+    deadline = time.monotonic() + timeout
     attempt = 0
     while time.monotonic() < deadline:
         checkpoint()
-        if process is not None and process.poll() is not None:
-            raise RuntimeError(
-                f"Xray завершился при запуске на порту {port}."
-                if port
-                else "sing-box завершился при проверке туннеля."
-            )
+        if process is not None and port is None and tun_reply(process) == b"E":
+            raise RuntimeError("sing-box завершился при проверке туннеля.")
+        if process is not None and port is not None and process.poll() is not None:
+            raise RuntimeError(f"Xray завершился при запуске на порту {port}.")
         domain = domains[attempt % len(domains)]
         limit = min(6, max(1, int(deadline - time.monotonic())))
         result = sp.run(
@@ -853,25 +1301,64 @@ def private_config(port, password, interface, private):
     }
 
 
-def monitor(folder, port, password, rules_path, main_tun, xray, private):
+def monitor(folder, port, password, rules_path, main_tun, xray, config, network):
+    private = config.get("private_network")
     relay = None
     active = None
     known_networks = (
         set(json.loads(rules_path.read_text())["rules"][0]["ip_cidr"]) if private else set()
     )
-    retry_at = 0
+    retry_at = guard_check = 0
+    wake = wake_marker()
+    last_check = time.time()
     try:
-        while main_tun.poll() is None and xray.poll() is None:
+        while xray.poll() is None:
             checkpoint()
             if time.monotonic() >= retry_at:
-                if not system_dns_ready():
-                    wait_for(system_dns_ready, 4, "Изменился системный DNS. Останавливаю туннель.")
+                if tun_reply(main_tun) == b"E":
+                    return "Остановился sing-box"
+                now = time.time()
+                marker = wake_marker()
+                woke = now - last_check > 9 or (marker is not None and marker != wake)
+                last_check = now
+                wake = marker
+                current = network_snapshot()
+                if current is None or current != network or woke:
+                    say("Сеть изменилась или Mac проснулся. Жду устойчивое подключение…")
+                    current = stable_network(main_tun)
+                    # При новой метке AutoJoin достаточно проверить работающий туннель.
+                    if current[:-1] != network[:-1]:
+                        main_tun.stable_snapshot = current
+                        return "Изменилось подключение к сети"
+                    say("Проверяю туннель после восстановления сети…")
+                    try:
+                        verify_tunnel(main_tun, config, timeout=10)
+                    except (InterruptedError, SupervisorLost):
+                        raise
+                    except (OSError, RuntimeError, sp.SubprocessError) as err:
+                        return f"Туннель после пробуждения не подтверждён ({err})"
+                    say("Маршруты, DNS и выходной IP в порядке.")
+                    network = current
+                    last_check = time.time()
+                elif not system_dns_ready():
+                    wait_for(system_dns_ready, 5, "Изменился системный DNS.")
+                candidate = corporate_interface(private) if private else None
+                if relay is not None and (candidate != active or relay.poll() is not None):
+                    close_child(relay)
+                    active = relay = None
+                    say("Корпоративный VPN отключён. Основной туннель работает.")
+                if config.get("kill_switch"):
+                    # До подтверждения SOA разрешаем только запрос к настроенному DNS.
+                    tunnels = [main_tun.guard_tun] + ([active] if active else [])
+                    probe = (candidate, private["dns"]) if candidate and not active else None
+                    if (
+                        sorted(tunnels) != main_tun.guard_tunnels
+                        or probe != main_tun.guard_probe
+                        or time.monotonic() >= guard_check
+                    ):
+                        sync_guard(main_tun, folder, tunnels, probe)
+                        guard_check = time.monotonic() + 20
                 try:
-                    candidate = corporate_interface(private) if private else None
-                    if relay is not None and (candidate != active or relay.poll() is not None):
-                        close_child(relay)
-                        active = relay = None
-                        say("Корпоративный VPN отключён. Основной туннель работает.")
                     if candidate and not active and corp_dns_ok(candidate, private):
                         conf = folder / "private.json"
                         save(conf, private_config(port, password, candidate, private))
@@ -901,9 +1388,13 @@ def monitor(folder, port, password, rules_path, main_tun, xray, private):
                         close_child(relay)
                     active = relay = None
                     say(f"Корпоративная сеть пока недоступна. Основной туннель работает. {err}")
+                if config.get("kill_switch"):
+                    tunnels = [main_tun.guard_tun] + ([active] if active else [])
+                    if sorted(tunnels) != main_tun.guard_tunnels or main_tun.guard_probe:
+                        sync_guard(main_tun, folder, tunnels)
                 retry_at = time.monotonic() + 4
             time.sleep(0.35)
-        raise RuntimeError("Завершился основной sing-box или Xray.")
+        return "Остановился Xray"
     finally:
         if relay is not None:
             close_child(relay)
@@ -955,80 +1446,171 @@ def xray_profile(upstream):
     return profile, port
 
 
+def verify_dns_with_retries(process):
+    for attempt in range(3):
+        checkpoint()
+        if tun_reply(process) == b"E":
+            raise RuntimeError("sing-box завершился при проверке DNS.")
+        try:
+            verify_dns()
+            return
+        except (InterruptedError, SupervisorLost):
+            raise
+        except (RuntimeError, OSError, sp.SubprocessError):
+            if attempt == 2:
+                raise
+            say("DNS пока недоступен. Повторяю проверку…")
+            delay(attempt + 1)
+
+
+def verify_tunnel(process, config, timeout=32):
+    tun_if = route_if(DNS_IP)
+    if not tun_if.startswith("utun"):
+        raise RuntimeError("Не найден интерфейс sing-box для DNS.")
+    if config.get("direct_rules"):
+        interface = physical_uplink()
+        if route_if("9.9.9.9", scope=interface) != interface:
+            raise RuntimeError("Нет прямого выхода для исключений.")
+    for address in ("9.9.9.9", "2620:fe::fe"):
+        actual = route_if(address)
+        if actual != tun_if:
+            raise RuntimeError(
+                f"Маршрут к {address}: {actual or 'отсутствует'}. Ожидался {tun_if}."
+            )
+    verify_dns_with_retries(process)
+    trace(config["expected_ip"], process=process, timeout=timeout)
+
+
+def start_tun(process, config):
+    def tun_ready():
+        if tun_reply(process) == b"E":
+            raise RuntimeError("sing-box завершился при запуске.")
+        return "172.16.0.1 -->" in output(["/sbin/ifconfig"])
+
+    tun_command(process, b"S")
+    wait_for(tun_ready, 10, "Не появился TUN sing-box.")
+    if config.get("kill_switch"):
+        process.guard_tun = route_if(DNS_IP)
+        if not re.fullmatch(r"utun[0-9]+", process.guard_tun):
+            raise RuntimeError("Нет интерфейса sing-box для Kill Switch.")
+        sync_guard(process, process.guard_folder, [process.guard_tun])
+    scoped = config.get("direct_rules") or config.get("kill_switch")
+    tun_command(process, b"B" if scoped else b"D")
+    wait_for(system_dns_ready, 8, "macOS не выбрала DNS туннеля.")
+    verify_tunnel(process, config)
+
+
+def prepare_tun(folder, config, upstream, port, private_port, password, rules_path):
+    private = config.get("private_network")
+    bootstrap_hosts, vpn_peers = [], set()
+    if private:
+        bootstrap_hosts, vpn_peers, networks = private_profile(private)
+        if rules_path.exists():
+            networks.update(json.loads(rules_path.read_text())["rules"][0]["ip_cidr"])
+        save(rules_path, private_rules(networks, private))
+    peers = set(config["provider"].get("server_ips", [])) or {
+        str(n.network_address) for n in proxy_peers(upstream)
+    }
+    transport = folder / "transport.json"
+    # После смены Wi-Fi прежние подключения могут ещё не восстановиться.
+    if not peers and config.get("kill_switch") and transport.exists():
+        peers = set(json.loads(transport.read_text()))
+    if not peers:
+        raise RuntimeError("Не удалось определить узел провайдера. Укажи provider.server_ips.")
+    save(transport, sorted(peers | vpn_peers))
+    conf = folder / "sing-box.json"
+    save(conf, runtime_config(config, port, private_port, password, rules_path, bootstrap_hosts))
+    run([SING, "check", "-c", conf])
+
+
+def run_session(folder, config, supervisor):
+    provider = config["provider"]
+    rules_path = folder / "private-routes.json"
+    recovering = False
+    failures = 0
+    while True:
+        checkpoint()
+        fast = recovering and failures == 0
+        if recovering:
+            stable = getattr(supervisor, "stable_snapshot", None)
+            if stable is not None:
+                supervisor.stable_snapshot = None
+            if stable is None or stable != network_snapshot():
+                stable_network(supervisor)
+        with ExitStack() as cycle:
+            try:
+                # На первом повторе используем уже запущенный Happ. Если он не
+                # отвечает, перезапускаем его, не перезаписывая состояние до VPN.
+                if recovering and not fast:
+                    # При недоступном внешнем клиенте не снимаем работающий TUN только ради ожидания.
+                    if provider["type"] == "socks5" and not socks(provider["port"]):
+                        raise RuntimeError("Ожидаю внешний SOCKS5-клиент.")
+                    pause_tun(supervisor)
+                upstream = upstream_port(provider, supervisor is None or fast)
+                profile, port = xray_profile(upstream)
+                xconf = folder / "xray.json"
+                save(xconf, profile)
+                x = launch([XRAY, "run", "-config", xconf])
+                cycle.callback(close_child, x)
+                if not recovering:
+                    trace(config["expected_ip"], port, x)
+                elif not fast and not config.get("kill_switch"):
+                    trace(config["expected_ip"], port, x, timeout=12)
+                if supervisor is None:
+                    say("Проверен выход через Xray, IP " + config["expected_ip"] + ".")
+                    return
+                with socket.socket() as reserve:
+                    reserve.bind(("127.0.0.1", 0))
+                    private_port = reserve.getsockname()[1]
+                password = secrets.token_urlsafe(24)
+                network = network_snapshot()
+                if network is None:
+                    raise RuntimeError("Нет подключения к физической сети.")
+                prepare_tun(folder, config, upstream, port, private_port, password, rules_path)
+                # На первом повторе старые маршруты остаются до готовности нового конфига.
+                if fast:
+                    pause_tun(supervisor)
+                if config.get("kill_switch"):
+                    supervisor.guard_folder = folder
+                    sync_guard(supervisor, folder, [])
+                start_tun(supervisor, config)
+                if config.get("kill_switch"):
+                    supervisor.protected = True
+                    say("Kill Switch включён. Блокировка прямого пакета подтверждена.")
+                say(
+                    ("VPN восстановлен. " if recovering else "Готово. ")
+                    + "Туннель, DNS и выходной IP проверены. Остановка по Ctrl+C."
+                )
+                recovering = True
+                failures = 0
+                reason = monitor(
+                    folder, private_port, password, rules_path, supervisor, x, config, network
+                )
+                say(reason + ". Восстанавливаю VPN…")
+            except (InterruptedError, SupervisorLost):
+                raise
+            except (RuntimeError, OSError, sp.SubprocessError) as err:
+                if not recovering:
+                    raise
+                seconds = (3, 6, 12, 24, 48, 60)[min(failures, 5)]
+                failures += 1
+                say(f"VPN не подтверждён. {err} Повтор через {seconds} с.")
+                delay(seconds)
+
+
 def session(check_only):
     config = settings()
-    provider = config["provider"]
-    private = config.get("private_network")
     run([XRAY, "run", "-test", "-config", XCONF], stdout=sp.DEVNULL)
     ensure_rules(config.get("direct_rules", []))
     with ExitStack() as cleanup:
         folder = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="run-", dir=BASE)))
-        conf = folder / "sing-box.json"
+        supervisor = None
         if not check_only:
             if "172.16.0.1 -->" in output(["/sbin/ifconfig"]):
                 raise RuntimeError("Адрес TUN занят. Останови прежний sing-box перед запуском.")
-            s = authorize_tun(conf)
-            cleanup.callback(close_child, s)
-        upstream = upstream_port(provider, check_only)
-        profile, port = xray_profile(upstream)
-        xconf = folder / "xray.json"
-        save(xconf, profile)
-        x = launch([XRAY, "run", "-config", xconf])
-        cleanup.callback(close_child, x)
-        trace(config["expected_ip"], port, x)
-        say("Проверен выход через Xray, IP " + config["expected_ip"] + ".")
-        if check_only:
-            return
-        with socket.socket() as reserve:
-            reserve.bind(("127.0.0.1", 0))
-            private_port = reserve.getsockname()[1]
-        password = secrets.token_urlsafe(24)
-        rules_path = folder / "private-routes.json"
-        bootstrap_hosts, vpn_peers = [], set()
-        if private:
-            bootstrap_hosts, vpn_peers, networks = private_profile(private)
-            save(rules_path, private_rules(networks, private))
-        peers = set(provider.get("server_ips", [])) or {
-            str(n.network_address) for n in proxy_peers(upstream)
-        }
-        if not peers:
-            raise RuntimeError("Не удалось определить узел провайдера. Укажи provider.server_ips.")
-        save(folder / "transport.json", sorted(peers | vpn_peers))
-        generated = runtime_config(
-            config, port, private_port, password, rules_path, bootstrap_hosts
-        )
-        save(conf, generated)
-        run([SING, "check", "-c", conf])
-        s.stdin.write(b"S")
-        s.stdin.flush()
-
-        def tun_ready():
-            if s.poll() is not None:
-                raise RuntimeError("sing-box завершился при запуске.")
-            return "172.16.0.1 -->" in output(["/sbin/ifconfig"])
-
-        wait_for(tun_ready, 10, "Не появился TUN sing-box.")
-        tun_if = route_if("172.16.0.2")
-        if not tun_if.startswith("utun"):
-            raise RuntimeError("Не найден интерфейс нового TUN для 172.16.0.2.")
-        direct = bool(config.get("direct_rules"))
-        s.stdin.write(b"B" if direct else b"D")
-        s.stdin.flush()
-        wait_for(system_dns_ready, 8, "macOS не выбрала DNS туннеля. Возвращаю прежний режим.")
-        if direct:
-            interface = physical_uplink()
-            if route_if("9.9.9.9", scope=interface) != interface:
-                raise RuntimeError("Не удалось настроить прямой выход для исключений.")
-        for address in ("9.9.9.9", "2620:fe::fe"):
-            actual = route_if(address)
-            if actual != tun_if:
-                raise RuntimeError(
-                    f"Маршрут к {address}: {actual or 'отсутствует'}. Ожидался {tun_if}."
-                )
-        verify_dns()
-        trace(config["expected_ip"], process=s)
-        say("Готово. Туннель и DNS проверены. Остановка по Ctrl+C.")
-        monitor(folder, private_port, password, rules_path, s, x, private)
+            supervisor = authorize_tun(folder / "sing-box.json")
+            cleanup.callback(close_supervisor, supervisor, config.get("kill_switch", False))
+        run_session(folder, config, supervisor)
 
 
 def check_setup():
@@ -1039,9 +1621,13 @@ def check_setup():
         )
     for binary in (XRAY, SING):
         if not os.access(binary, os.X_OK):
-            raise RuntimeError(f"Не найден {binary}. Проверь установку через brew install xray sing-box.")
+            raise RuntimeError(
+                f"Не найден {binary}. Проверь установку через brew install xray sing-box."
+            )
     if "REPLACE_WITH_" in XCONF.read_text():
-        raise ValueError("Замени заглушки в xray.json параметрами выходного сервера по разделу 4 README.")
+        raise ValueError(
+            "Замени заглушки в xray.json параметрами выходного сервера по разделу 4 README."
+        )
     if settings()["expected_ip"] == "203.0.113.10":
         raise ValueError("Укажи реальный IP выхода в expected_ip файла settings.json.")
 
@@ -1050,7 +1636,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["start", "restart", "stop", "check", "dns", "update-rules"],
+        choices=["start", "restart", "stop", "unlock", "check", "dns", "update-rules"],
         nargs="?",
         default="start",
     )
@@ -1068,10 +1654,11 @@ def main():
             raise RuntimeError("Выполни make init в каталоге проекта и заполни settings.json.")
         update_rules(settings().get("direct_rules", []))
         return
-    if action == "stop" and not BASE.exists():
+    if action in ("stop", "unlock") and not BASE.exists():
+        unlock()
         say("Профиль остановлен.")
         return
-    if action != "stop":
+    if action not in ("stop", "unlock"):
         check_setup()
     if action == "restart":
         # Не останавливаем текущую сессию, если профиль заведомо не готов.
@@ -1091,16 +1678,24 @@ def main():
             say("Останавливаю профиль…")
             fcntl.flock(lock, fcntl.LOCK_EX)
         STOP.unlink(missing_ok=True)
-        if action == "stop":
+        if action in ("stop", "unlock"):
+            unlock()
             restore()
             say("Профиль остановлен.")
             return
+        if PF_STATE.exists():
+            raise RuntimeError("Осталась блокировка Kill Switch. Выполни julis-vpn unlock.")
         if STATE.exists():
             restore()
         try:
             session(action == "check")
         finally:
-            restore()
+            if PF_STATE.exists():
+                say(
+                    "Осталась запись Kill Switch. Защита не подтверждена. Выполни julis-vpn unlock."
+                )
+            else:
+                restore()
             STOP.unlink(missing_ok=True)
 
 
