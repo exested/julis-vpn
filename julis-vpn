@@ -1,0 +1,1113 @@
+#!/usr/bin/python3 -I
+"""VPN для macOS через локальный SOCKS5 и собственный сервер Xray."""
+import argparse
+from contextlib import ExitStack
+import urllib.request
+import errno
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import select
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+BASE = Path.home() / ".config/julis-vpn"
+STATE = BASE / "restore.json"
+STOP = BASE / "stop.request"
+XRAY = "/opt/homebrew/bin/xray"
+SING = "/opt/homebrew/bin/sing-box"
+XCONF = BASE / "xray.json"
+SETTINGS = BASE / "settings.json"
+RULES = BASE / "rules"
+DNS_IP = "172.16.0.2"
+ALLOWED_RULES = ("geoip-ru", "geosite-vk", "geosite-ozon")
+PREFS = "com.happ"
+TUN = "Preferences.AdvancedSettings.tun"
+PROXY = "Preferences.AdvancedSettings.systemProxy"
+SOCKS_KEY = "Preferences.allowConnectionFromLAN.Socks5Port"
+HTTP_KEY = "Preferences.allowConnectionFromLAN.HTTPPort"
+interrupted = False
+
+
+def settings():
+    data = json.loads(SETTINGS.read_text())
+    if not isinstance(data, dict):
+        raise ValueError("settings.json должен содержать объект JSON.")
+    provider = data.get("provider")
+    if not isinstance(provider, dict) or provider.get("type") not in ("happ", "socks5"):
+        raise ValueError("В provider.type укажи happ или socks5.")
+    if provider["type"] == "socks5":
+        port = provider.get("port")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("Для локального SOCKS5 нужен порт от 1 до 65535.")
+        if provider.get("host", "127.0.0.1") != "127.0.0.1":
+            raise ValueError("Поддерживается локальный SOCKS5 на 127.0.0.1.")
+        for peer in provider.get("server_ips", []):
+            if not ipaddress.ip_address(peer).is_global:
+                raise ValueError("В server_ips нужны публичные IP узлов провайдера.")
+    data["expected_ip"] = str(ipaddress.ip_address(data.get("expected_ip", "")))
+    rules = data.get("direct_rules", [])
+    if (
+        not isinstance(rules, list)
+        or any(t not in ALLOWED_RULES for t in rules)
+        or len(set(rules)) != len(rules)
+    ):
+        raise ValueError("Неизвестный набор в direct_rules.")
+    private = data.get("private_network")
+    if private is not None:
+        if (
+            not isinstance(private, dict)
+            or not private.get("domains")
+            or not isinstance(private["domains"], list)
+        ):
+            raise ValueError("В private_network.domains укажи список доменов.")
+        if any(
+            not isinstance(d, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]+", d)
+            for d in private["domains"]
+        ):
+            raise ValueError("Домены указываются строчными буквами без маски.")
+        private["dns"] = str(ipaddress.IPv4Address(private.get("dns", "")))
+    return data
+
+
+def update_rules(tags):
+    RULES.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=RULES) as folder:
+        for tag in tags:
+            kind = tag.split("-")[0]
+            url = f"https://raw.githubusercontent.com/SagerNet/sing-{kind}/rule-set/{tag}.srs"
+            dest = Path(folder) / (tag + ".srs")
+            with urllib.request.urlopen(url, timeout=20) as response:
+                data = response.read(4 * 1024 * 1024)
+            if not data.startswith(b"SRS") or len(data) >= 4 * 1024 * 1024:
+                raise ValueError(f"Некорректный файл {tag}.")
+            dest.write_bytes(data)
+            run([SING, "rule-set", "decompile", "-o", str(dest) + ".json", dest], stdout=sp.DEVNULL)
+        for tag in tags:
+            name = tag + ".srs"
+            os.replace(Path(folder) / name, RULES / name)
+            say("Обновлён " + tag)
+
+
+def ensure_rules(tags):
+    missing = [tag for tag in tags if not (RULES / (tag + ".srs")).is_file()]
+    if missing:
+        update_rules(missing)
+
+
+def system_dns_ready():
+    config = output(["/usr/sbin/scutil", "--dns"]).split("DNS configuration (for scoped queries)")[
+        0
+    ]
+    for resolver in re.split(r"resolver #\d+", config):
+        servers = re.findall(r"nameserver\[\d+\]\s*:\s*(\S+)", resolver)
+        if servers and not re.search(r"^\s*domain\s*:", resolver, re.M):
+            return servers == [DNS_IP]
+    return False
+
+
+def verify_dns():
+    if not system_dns_ready():
+        raise RuntimeError(f"Системный DNS macOS не переключился на {DNS_IP}.")
+    reply = output(["/usr/bin/dig", "+tries=1", "+time=4", "@" + DNS_IP, "example.com", "A"])
+    if "status: NOERROR" not in reply or not re.search(r"IN\s+A\s+\d", reply):
+        raise RuntimeError("DNS sing-box не вернул адрес example.com.")
+    say("Системный DNS → sing-box → DNS over HTTPS через Xray.")
+
+
+def say(message):
+    print(message, flush=True)
+
+
+def run(args, **opts):
+    return sp.run(args, check=True, **opts)
+
+
+def output(args):
+    return sp.check_output(args, text=True, timeout=10)
+
+
+def save(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=BASE, delete=False) as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def requested_stop(*_):
+    global interrupted
+    interrupted = True
+
+
+def checkpoint():
+    if interrupted or STOP.exists():
+        raise InterruptedError("Остановка запрошена.")
+
+
+def wait_for(predicate, seconds, message, restoring=False):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if not restoring:
+            checkpoint()
+        if predicate():
+            return
+        time.sleep(0.25)
+    raise RuntimeError(message)
+
+
+def socks(port, method=0):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.6) as conn:
+            conn.sendall(bytes((5, 1, method)))
+            return conn.recv(2) == bytes((5, method))
+    except OSError:
+        return False
+
+
+def happ_pid():
+    match = sp.run(
+        [
+            "/usr/bin/pgrep",
+            "-u",
+            str(os.getuid()),
+            "-f",
+            r"^/Applications/Happ[.]app/Contents/MacOS/Happ([[:space:]]|$)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if match.returncode == 1:
+        return None
+    match.check_returncode()
+    pids = match.stdout.split()
+    if len(pids) != 1:
+        raise RuntimeError("Найдено несколько экземпляров Happ. Оставь один и повтори запуск.")
+    return int(pids[0])
+
+
+def happ_running():
+    return happ_pid() is not None
+
+
+def happ_link(action):
+    run(["/usr/bin/open", "-b", "com.happ.www", "happ://" + action])
+
+
+def happ_ports(settings):
+    return int(settings.get(SOCKS_KEY) or 10808), int(settings.get(HTTP_KEY) or 10809)
+
+
+def connect_happ(restoring=False):
+    port, _ = happ_ports(prefs())
+    run(["/usr/bin/open", "-b", "com.happ.www"])
+    wait_for(happ_running, 12, "Приложение Happ не запустилось.", restoring)
+    # При автоподключении повторный connect может запустить ещё одно ядро на тех же портах.
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        if socks(port):
+            return
+        if not restoring:
+            checkpoint()
+        time.sleep(0.25)
+    happ_link("connect")
+    wait_for(lambda: socks(port), 35, f"Happ не открыл SOCKS-порт {port}.", restoring)
+
+
+def proxy_listeners(ports):
+    listeners = {}
+    for line in output(["/usr/sbin/netstat", "-anv", "-p", "tcp"]).splitlines():
+        fields = line.split()
+        if len(fields) < 7 or fields[5] != "LISTEN":
+            continue
+        endpoint = fields[3].rsplit(".", 1)
+        if (
+            len(endpoint) == 2
+            and endpoint[0] in ("127.0.0.1", "*")
+            and endpoint[1].isdigit()
+            and int(endpoint[1]) in ports
+        ):
+            owner = next((f for f in fields[6:] if re.fullmatch(r"[^: ]+:\d+", f)), "")
+            listeners[int(endpoint[1])] = owner
+    return listeners
+
+
+def quit_happ():
+    pid = happ_pid()
+    ports = happ_ports(prefs())
+    port = ports[0]
+    previous = proxy_listeners(ports)
+    owned = {port for port, owner in previous.items() if owner and owner == previous.get(ports[0])}
+    if pid is not None and (socks(port) or happ_tun()):
+        happ_link("disconnect")
+    wait_for(
+        lambda: not socks(port)
+        and not happ_tun()
+        and not owned.intersection(proxy_listeners(ports)),
+        20,
+        "Happ не отключил VPN. Проверь состояние подключения в его окне.",
+        restoring=True,
+    )
+    if pid is not None and happ_pid() == pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    wait_for(
+        lambda: not happ_running(),
+        12,
+        "Happ остался открыт. Заверши его через меню приложения и повтори команду.",
+        restoring=True,
+    )
+
+
+def prefs():
+    data = sp.check_output(["/usr/bin/defaults", "export", PREFS, "-"])
+    return plistlib.loads(data)
+
+
+def restore():
+    if not STATE.exists():
+        return
+    state = json.loads(STATE.read_text())
+    say("Возвращаю исходный режим Happ…")
+    current = prefs()
+    if any(current.get(key) != value for key, value in state["keys"].items()):
+        quit_happ()
+        current = prefs()
+        for key, value in state["keys"].items():
+            if value is None:
+                if key in current:
+                    run(["/usr/bin/defaults", "delete", PREFS, key])
+            else:
+                kind = (
+                    "-bool"
+                    if key in (TUN, PROXY)
+                    else ("-int" if type(value) is int else "-string")
+                )
+                run(["/usr/bin/defaults", "write", PREFS, key, kind, str(value)])
+    original_port = int(state["keys"].get(SOCKS_KEY) or 10808)
+    if state["connected"]:
+        if not socks(original_port):
+            connect_happ(restoring=True)
+        if state["happ_tun"]:
+            wait_for(
+                happ_tun, 15, "Туннель Happ пока не появился. Переподключи профиль в Happ.", True
+            )
+    else:
+        if socks(original_port) or (not state["running"] and happ_running()):
+            quit_happ()
+        if state["running"] and not happ_running():
+            run(["/usr/bin/open", "-b", "com.happ.www"])
+    STATE.unlink()
+    say("Исходный режим Happ восстановлен.")
+
+
+def happ_tun():
+    # Адрес шлюза собственного TUN Happ на этом Mac.
+    return bool(
+        re.search(
+            r"^default\s+169\.254\.10\.1\s+\S+\s+utun\d+",
+            output(["/usr/sbin/netstat", "-nr", "-f", "inet"]),
+            flags=re.M,
+        )
+    )
+
+
+def local_happ():
+    p = prefs()
+    keys = {k: p.get(k) for k in (TUN, PROXY, SOCKS_KEY, HTTP_KEY)}
+    if any(
+        v is not None and type(v) not in (int, bool) for k, v in keys.items() if k in (TUN, PROXY)
+    ):
+        raise RuntimeError("Установленная версия Happ использует другой формат настроек.")
+    old_socks, _ = happ_ports(p)
+    save(
+        STATE,
+        {
+            "keys": keys,
+            "running": happ_running(),
+            "connected": socks(old_socks),
+            "happ_tun": happ_tun(),
+        },
+    )
+    quit_happ()
+    checkpoint()
+    # Новые локальные порты не пересекаются со старым ядром и его закрывающимися соединениями.
+    with socket.socket() as proxy, socket.socket() as http:
+        for sock in (proxy, http):
+            sock.bind(("127.0.0.1", 0))
+        port = proxy.getsockname()[1]
+        for key in (TUN, PROXY):
+            run(["/usr/bin/defaults", "write", PREFS, key, "-bool", "false"])
+        for key, number in ((SOCKS_KEY, port), (HTTP_KEY, http.getsockname()[1])):
+            run(["/usr/bin/defaults", "write", PREFS, key, "-int", str(number)])
+    connect_happ()
+    if happ_tun() or re.search(
+        r"(?:HTTP|HTTPS|SOCKS|ProxyAutoConfig)Enable\s*:\s*1",
+        output(["/usr/sbin/scutil", "--proxy"]),
+    ):
+        raise RuntimeError(
+            "Туннель Happ или системный прокси активен. Совмещать их с новым TUN нельзя."
+        )
+    return port
+
+
+def route_if(address, scope=None):
+    family = "-inet6" if ipaddress.ip_address(address).version == 6 else "-inet"
+    result = sp.run(
+        ["/sbin/route", "-n", "get", family, *(["-ifscope", scope] if scope else []), address],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if "not in table" in result.stderr:
+        return ""
+    result.check_returncode()
+    match = re.search(r"^\s*interface:\s*(\S+)", result.stdout, re.M)
+    return match.group(1) if match else ""
+
+
+def networks_on(interface, family):
+    result = []
+    for line in output(["/usr/sbin/netstat", "-nr", "-f", family]).splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[3] != interface or fields[0] == "default":
+            continue
+        dest = fields[0].split("%")[0]
+        if family == "inet":
+            base, sep, prefix = dest.partition("/")
+            parts = base.split(".")
+            dest = (
+                ".".join(parts + ["0"] * (4 - len(parts)))
+                + "/"
+                + (prefix if sep else str(8 * len(parts)))
+            )
+        try:
+            result.append(ipaddress.ip_network(dest, strict=False))
+        except ValueError:
+            continue
+    return result
+
+
+def corporate_interface(private):
+    try:
+        interface = route_if(private["dns"])
+        if re.fullmatch(r"(utun|ppp|ipsec)\d+", interface):
+            details = output(["/sbin/ifconfig", interface])
+            if "inet 172.16.0.1 " not in details and "inet 169.254.10.2 " not in details:
+                return interface
+    except (OSError, sp.SubprocessError):
+        pass
+    return None
+
+
+def corp_dns_ok(interface, private):
+    # Привязываем пробный запрос к адресу выбранного OpenVPN-интерфейса.
+    details = output(["/sbin/ifconfig", interface])
+    address = re.search(r"^\s*inet (\S+) ", details, re.M)
+    if not address:
+        return False
+    reply = output(
+        [
+            "/usr/bin/dig",
+            "+tries=1",
+            "+time=2",
+            "-b",
+            address.group(1),
+            "@" + private["dns"],
+            private["domains"][-1],
+            "SOA",
+        ]
+    )
+    return "status: NOERROR" in reply and route_if(private["dns"]) == interface
+
+
+def physical_uplink():
+    # После отключения TUN Happ сохраняется и при подключённом OpenVPN.
+    routes = output(["/usr/sbin/netstat", "-nr", "-f", "inet"])
+    for line in routes.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[0] != "default" or not re.fullmatch(r"en\d+", fields[3]):
+            continue
+        interface = fields[3]
+        info = output(["/sbin/ifconfig", interface])
+        if "status: active" in info and re.search(r"^\s*inet ", info, re.M):
+            return interface
+    raise RuntimeError(
+        "У macOS нет активного интерфейса Wi-Fi или Ethernet с маршрутом по умолчанию."
+    )
+
+
+def proxy_peers(port):
+    owner = proxy_listeners([port]).get(port)
+    peers = set()
+    if owner:
+        for line in output(["/usr/sbin/netstat", "-anv", "-p", "tcp"]).splitlines():
+            fields = line.split()
+            if len(fields) < 7 or fields[5] != "ESTABLISHED" or owner not in fields[6:]:
+                continue
+            host = fields[4].rsplit(".", 1)[0].split("%")[0]
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                continue
+            if addr.is_global:
+                peers.add(ipaddress.ip_network(addr))
+    return peers
+
+
+def private_profile(private):
+    directory = Path.home() / "Library/Application Support/OpenVPN Connect"
+    hosts, peers, networks = set(), set(), set()
+    for profile in (directory / "profiles").glob("*.ovpn"):
+        for host in re.findall(
+            r"^\s*remote\s+([^\s#;]+)", profile.read_text(errors="replace"), re.M
+        ):
+            host = host.strip('"').lower()
+            if host.endswith(tuple("." + d for d in private["domains"])):
+                hosts.add(host)
+    log = directory / "log/ovpn.log"
+    if log.exists():
+        history = log.read_text(errors="replace")
+        for host, ip in re.findall(r"Connecting to \[([^\]]+)\]:\d+ \(([0-9a-fA-F.:]+)\)", history):
+            if host.lower() in hosts:
+                peers.add(str(ipaddress.ip_address(ip)))
+        # Берём PUSH-настройки только из сеансов с корпоративным DNS.
+        for block in re.split(r"(?=Connecting to \[)", history):
+            if "[dhcp-option] [DNS] [" + private["dns"] + "]" in block:
+                for address, mask in re.findall(r"\[route\] \[([0-9.]+)\] \[([0-9.]+)\]", block):
+                    network = ipaddress.ip_network(address + "/" + mask, strict=False)
+                    if network.prefixlen > 1:
+                        networks.add(str(network))
+    return sorted(hosts), peers, networks
+
+
+def runtime_config(config, local_port, private_port, password, rules_path, bootstrap_hosts=()):
+    tun = {
+        "type": "tun",
+        "tag": "tun-in",
+        "auto_route": True,
+        "strict_route": False,
+        "address": ["172.16.0.1/30", "fd76:a482:f3e2::1/126"],
+        "route_address": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
+    }
+    outbounds = [
+        {
+            "type": "socks",
+            "tag": "proxy",
+            "server": "127.0.0.1",
+            "server_port": local_port,
+            "version": "5",
+        },
+        {"type": "direct", "tag": "direct", "bind_interface": physical_uplink()},
+    ]
+    rules = [{"inbound": "tun-in", "port": 53, "action": "hijack-dns"}]
+    provider = config["provider"]
+    process_path = (
+        "/Applications/Happ.app/Contents/MacOS/core/xray"
+        if provider["type"] == "happ"
+        else provider.get("process_path")
+    )
+    if process_path:
+        rules.append({"process_path": process_path, "outbound": "direct"})
+    rules.append({"inbound": "tun-in", "action": "sniff"})
+    sets = []
+    dns = {
+        "servers": [{"type": "https", "tag": "doh", "server": "1.1.1.1", "detour": "proxy"}],
+        "rules": [],
+        "final": "doh",
+    }
+    private = config.get("private_network")
+    if private:
+        outbounds.append(
+            {
+                "type": "socks",
+                "tag": "private",
+                "server": "127.0.0.1",
+                "server_port": private_port,
+                "version": "5",
+                "username": "private",
+                "password": password,
+            }
+        )
+        sets.append(
+            {
+                "type": "local",
+                "tag": "private-networks",
+                "format": "source",
+                "path": str(rules_path),
+            }
+        )
+        if bootstrap_hosts:
+            dns["rules"].append({"domain": list(bootstrap_hosts), "server": "doh"})
+            rules.append({"domain": list(bootstrap_hosts), "outbound": "direct"})
+        dns["servers"].append(
+            {"type": "udp", "tag": "corp", "server": private["dns"], "detour": "private"}
+        )
+        dns["rules"].append({"domain_suffix": private["domains"], "server": "corp"})
+        rules.extend(
+            [
+                {"domain_suffix": private["domains"], "outbound": "private"},
+                {"rule_set": "private-networks", "outbound": "private"},
+            ]
+        )
+    direct = config.get("direct_rules", [])
+    for tag in direct:
+        sets.append(
+            {"type": "local", "tag": tag, "format": "binary", "path": str(RULES / (tag + ".srs"))}
+        )
+    if direct:
+        rules.append({"rule_set": direct, "outbound": "direct"})
+    return {
+        "log": {"level": "warn"},
+        "inbounds": [tun],
+        "outbounds": outbounds,
+        "dns": dns,
+        "route": {
+            "auto_detect_interface": False,
+            "final": "proxy",
+            "default_domain_resolver": "doh",
+            "rule_set": sets,
+            "rules": rules,
+        },
+    }
+
+
+# Оба дочерних процесса завершаются и при аварийном закрытии основного скрипта.
+WATCH = r"""
+import ipaddress, json, os, re, select, signal, subprocess, sys, uuid
+routes = []
+
+scoped = []
+def direct_routes():
+    # Только для сокетов с явной привязкой к физическому интерфейсу.
+    for family, default in (("inet", "0.0.0.0/0"), ("inet6", "::/0")):
+        table = subprocess.check_output(["/usr/sbin/netstat","-nr","-f",family],text=True)
+        for line in table.splitlines():
+            fields = line.split()
+            if len(fields)<4 or fields[0]!="default" or not re.fullmatch(r"en\d+", fields[3]):
+                continue
+            gateway, interface = fields[1], fields[3]
+            info = subprocess.check_output(["/sbin/ifconfig",interface],text=True)
+            if "status: active" not in info:
+                continue
+            if family == "inet6" and not re.search(r"^\s*inet6 [23][a-f0-9]{3}:",info,re.M):
+                continue
+            try:
+                ipaddress.ip_address(gateway.split("%")[0])
+            except ValueError:
+                continue
+            for net in ipaddress.ip_network(default).subnets(new_prefix=2):
+                args = ["-"+family,"-net",str(net),"-ifscope",interface,gateway]
+                added = subprocess.run(["/sbin/route","-n","add",*args],capture_output=True,text=True)
+                if added.returncode == 0 and not added.stderr.strip():
+                    scoped.append(args)
+            break
+
+def pin_peers(conf):
+    with open(os.path.join(os.path.dirname(conf), "transport.json")) as f:
+        peers = json.load(f)
+    for value in peers:
+        ip = ipaddress.ip_address(value)
+        if not ip.is_global:
+            continue
+        family = "-inet" if ip.version == 4 else "-inet6"
+        cmd = ["/sbin/route","-n","get",family,str(ip)]
+        result = subprocess.run(cmd,capture_output=True,text=True)
+        gateway = re.search(r"^\s*gateway:\s*(\S+)",result.stdout,re.M)
+        interface = re.search(r"^\s*interface:\s*(en\d+)\s*$",result.stdout,re.M)
+        if not gateway or not interface:
+            continue
+        gw = gateway.group(1)
+        try: ipaddress.ip_address(gw.split("%")[0])
+        except ValueError: continue
+        flags = re.search(r"flags:\s*<([^>]+)>",result.stdout)
+        if flags and "HOST" in flags.group(1).split(",") and "STATIC" in flags.group(1).split(","):
+            continue
+        args = [family,"-host",str(ip),gw]
+        added = subprocess.run(["/sbin/route","-n","add",*args],capture_output=True,text=True)
+        if added.returncode == 0 and not added.stderr.strip():
+            routes.append((args,cmd,gw,interface.group(1)))
+def unpin_peers():
+    for args in reversed(scoped):
+        subprocess.run(["/sbin/route","-n","delete",*args],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    for args,cmd,gw,interface in reversed(routes):
+        current = subprocess.run(cmd,capture_output=True,text=True).stdout
+        if re.search(r"^\s*gateway:\s*"+re.escape(gw)+r"\s*$",current,re.M) and re.search(
+            r"^\s*interface:\s*"+re.escape(interface)+r"\s*$",current,re.M):
+            subprocess.run(["/sbin/route","-n","delete",*args],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+privileged = sys.argv[1] == "--wait-for-start"
+if sys.argv[1] == "--wait-for-start":
+    del sys.argv[1]
+    os.write(1, b"R")
+    os.dup2(2, 1)
+    if os.read(0, 1) != b"S":
+        sys.exit(0)
+p = store = None
+def stop(*args):
+    raise SystemExit(0)
+try:
+    for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, stop)
+    if privileged:
+        pin_peers(sys.argv[-1])
+    p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+    while p.poll() is None:
+        if store is not None and store.poll() is not None:
+            raise RuntimeError("Закрылась временная сессия DNS macOS.")
+        if not select.select([0], [], [], 0.25)[0]:
+            continue
+        command = os.read(0, 1)
+        if not command:
+            break
+        if privileged and command in (b"D", b"B") and store is None:
+            if command == b"B":
+                direct_routes()
+            store = subprocess.Popen(["/usr/sbin/scutil"],stdin=subprocess.PIPE,text=True)
+            store.stdin.write('d.init\nd.add ServerAddresses * 172.16.0.2\n'
+                              'd.add SupplementalMatchDomains * ""\nd.add SearchOrder # 1\n'
+                              'd.add SupplementalMatchDomainsNoSearch # 1\n'
+                              f'add State:/Network/Service/{uuid.uuid4()}/DNS temporary\n')
+            store.stdin.flush()
+finally:
+    for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, signal.SIG_IGN)
+    if store is not None:
+        try:
+            store.stdin.close()
+        except BrokenPipeError:
+            pass
+        try: store.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            store.kill()
+            store.wait()
+    if p is not None and p.poll() is None:
+        p.terminate()
+        try: p.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    unpin_peers()
+sys.exit(p.returncode)
+"""
+
+
+def launch(args, privileged=False):
+    cmd = ["/usr/bin/python3", "-I", "-S", "-c", WATCH]
+    if privileged:
+        cmd = ["/usr/bin/sudo", "--"] + cmd + ["--wait-for-start"]
+    return sp.Popen(
+        cmd + [str(x) for x in args],
+        stdin=sp.PIPE,
+        stdout=sp.PIPE if privileged else None,
+        start_new_session=not privileged,
+    )
+
+
+def authorize_tun(conf):
+    process = launch([SING, "run", "-c", conf], privileged=True)
+    try:
+        # Пароль читает sudo из терминала. Таймер поднятия TUN начнётся позже.
+        while True:
+            checkpoint()
+            if select.select([process.stdout], [], [], 0.25)[0]:
+                if process.stdout.read(1) != b"R":
+                    raise RuntimeError(
+                        "sudo не разрешил запуск sing-box. Настройки Happ ещё не менялись."
+                    )
+                return process
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+        close_child(process)
+        raise
+    finally:
+        process.stdout.close()
+
+
+def close_child(p):
+    try:
+        p.stdin.close()
+    except BrokenPipeError:
+        pass
+    p.wait(timeout=15)
+
+
+def trace(expected_ip, port=None, process=None):
+    domains = (
+        ("www.cloudflare.com", "cloudflare.com")
+        if port is None
+        else ("www.cloudflare.com", "chatgpt.com", "claude.com")
+    )
+    proxy_args = (
+        ["--noproxy", "*"]
+        if port is None
+        else ["--noproxy", "", "--socks5-hostname", f"127.0.0.1:{port}"]
+    )
+    errors = []
+    deadline = time.monotonic() + 32
+    attempt = 0
+    while time.monotonic() < deadline:
+        checkpoint()
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(
+                f"Xray завершился при запуске на порту {port}."
+                if port
+                else "sing-box завершился при проверке туннеля."
+            )
+        domain = domains[attempt % len(domains)]
+        limit = min(6, max(1, int(deadline - time.monotonic())))
+        result = sp.run(
+            [
+                "/usr/bin/curl",
+                "-q",
+                "-fsS",
+                "--max-time",
+                str(limit),
+                *proxy_args,
+                f"https://{domain}/cdn-cgi/trace",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=limit + 2,
+        )
+        if result.returncode == 0:
+            ips = [line[3:] for line in result.stdout.splitlines() if line.startswith("ip=")]
+            if ips == [expected_ip]:
+                return
+            if ips:
+                raise RuntimeError(f"Выходной IP {ips[0]}, ожидался {expected_ip}.")
+        errors.append(
+            f"{domain}: curl {result.returncode}"
+            if result.returncode
+            else f"{domain}: нет IP в ответе"
+        )
+        if attempt == 0:
+            say("Ожидаю соединение через выходной сервер…")
+        attempt += 1
+        time.sleep(0.7)
+    raise RuntimeError("Выходной IP не подтверждён. " + ", ".join(errors[-len(domains) :]))
+
+
+def select_xray_port(preferred):
+    with socket.socket() as test:
+        test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            test.bind(("127.0.0.1", preferred))
+            test.listen(1)
+        except OSError as err:
+            if err.errno != errno.EADDRINUSE:
+                raise
+            with socket.socket() as spare:
+                spare.bind(("127.0.0.1", 0))
+                return spare.getsockname()[1]
+    return preferred
+
+
+def private_rules(networks, private):
+    return {"version": 3, "rules": [{"ip_cidr": sorted(networks | {private["dns"] + "/32"})}]}
+
+
+def private_config(port, password, interface, private):
+    return {
+        "log": {"level": "warn"},
+        "inbounds": [
+            {
+                "type": "socks",
+                "tag": "private-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "users": [{"username": "private", "password": password}],
+            }
+        ],
+        "dns": {
+            "servers": [
+                {
+                    "type": "udp",
+                    "tag": "corp",
+                    "server": private["dns"],
+                    "bind_interface": interface,
+                }
+            ]
+        },
+        "outbounds": [
+            {
+                "type": "direct",
+                "tag": "openvpn",
+                "bind_interface": interface,
+                "domain_resolver": "corp",
+            }
+        ],
+        "route": {"final": "openvpn"},
+    }
+
+
+def monitor(folder, port, password, rules_path, main_tun, xray, private):
+    relay = None
+    active = None
+    known_networks = (
+        set(json.loads(rules_path.read_text())["rules"][0]["ip_cidr"]) if private else set()
+    )
+    retry_at = 0
+    try:
+        while main_tun.poll() is None and xray.poll() is None:
+            checkpoint()
+            if time.monotonic() >= retry_at:
+                if not system_dns_ready():
+                    wait_for(system_dns_ready, 4, "Изменился системный DNS. Останавливаю туннель.")
+                try:
+                    candidate = corporate_interface(private) if private else None
+                    if relay is not None and (candidate != active or relay.poll() is not None):
+                        close_child(relay)
+                        active = relay = None
+                        say("Корпоративный VPN отключён. Основной туннель работает.")
+                    if candidate and not active and corp_dns_ok(candidate, private):
+                        conf = folder / "private.json"
+                        save(conf, private_config(port, password, candidate, private))
+                        run([SING, "check", "-c", conf])
+                        relay = launch([SING, "run", "-c", conf])
+                        wait_for(
+                            lambda: relay.poll() is not None or socks(port, 2),
+                            4,
+                            "Локальный корпоративный прокси не запустился.",
+                        )
+                        if relay.poll() is not None:
+                            raise RuntimeError(
+                                "Не удалось запустить локальный корпоративный прокси."
+                            )
+                        active = candidate
+                        say("Корпоративный VPN подключён через " + active + ".")
+                    if active:
+                        routes = networks_on(active, "inet") + networks_on(active, "inet6")
+                        networks = {str(n) for n in routes if n.prefixlen > 1}
+                        if not networks.issubset(known_networks):
+                            known_networks.update(networks)
+                            save(rules_path, private_rules(known_networks, private))
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError, RuntimeError, sp.SubprocessError) as err:
+                    if relay is not None:
+                        close_child(relay)
+                    active = relay = None
+                    say(f"Корпоративная сеть пока недоступна. Основной туннель работает. {err}")
+                retry_at = time.monotonic() + 4
+            time.sleep(0.35)
+        raise RuntimeError("Завершился основной sing-box или Xray.")
+    finally:
+        if relay is not None:
+            close_child(relay)
+
+
+def upstream_port(provider, check_only):
+    if provider["type"] == "happ":
+        current = prefs()
+        required = provider.get("subscription_id")
+        if required and str(current.get("Preferences.lastSubscription")) != str(required):
+            raise RuntimeError("Выбери нужную подписку Happ или обнови provider.subscription_id.")
+        if not check_only:
+            return local_happ()
+        port, _ = happ_ports(current)
+    else:
+        port = provider["port"]
+    if not socks(port):
+        raise RuntimeError(f"Запусти локальный SOCKS5 без авторизации на 127.0.0.1:{port}.")
+    return port
+
+
+def xray_profile(upstream):
+    profile = json.loads(XCONF.read_text())
+    inbound = next(
+        (
+            i
+            for i in profile.get("inbounds", [])
+            if i.get("protocol") == "socks" and i.get("listen") == "127.0.0.1"
+        ),
+        None,
+    )
+    outbounds = profile.get("outbounds", [])
+    if not inbound or not outbounds:
+        raise ValueError("Проверь локальный вход SOCKS и выходы в xray.json.")
+    tag = outbounds[0].get("streamSettings", {}).get("sockopt", {}).get("dialerProxy")
+    via = next(
+        (o for o in outbounds if tag and o.get("tag") == tag and o.get("protocol") == "socks"), None
+    )
+    if not via:
+        raise ValueError("Первый выход Xray должен ссылаться на SOCKS через sockopt.dialerProxy.")
+    if outbounds[0]["streamSettings"].get("security") not in ("tls", "reality"):
+        raise ValueError("Для соединения с выходным сервером нужен REALITY или TLS.")
+    if outbounds[0]["streamSettings"].get("tlsSettings", {}).get("allowInsecure"):
+        raise ValueError("Включи проверку сертификата TLS выходного сервера.")
+    profile["log"] = {"loglevel": "warning", "access": "none"}
+    via["settings"] = {"servers": [{"address": "127.0.0.1", "port": upstream}]}
+    port = select_xray_port(inbound["port"])
+    inbound["port"] = port
+    return profile, port
+
+
+def session(check_only):
+    config = settings()
+    provider = config["provider"]
+    private = config.get("private_network")
+    run([XRAY, "run", "-test", "-config", XCONF], stdout=sp.DEVNULL)
+    ensure_rules(config.get("direct_rules", []))
+    with ExitStack() as cleanup:
+        folder = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="run-", dir=BASE)))
+        conf = folder / "sing-box.json"
+        if not check_only:
+            if "172.16.0.1 -->" in output(["/sbin/ifconfig"]):
+                raise RuntimeError("Адрес TUN занят. Останови прежний sing-box перед запуском.")
+            s = authorize_tun(conf)
+            cleanup.callback(close_child, s)
+        upstream = upstream_port(provider, check_only)
+        profile, port = xray_profile(upstream)
+        xconf = folder / "xray.json"
+        save(xconf, profile)
+        x = launch([XRAY, "run", "-config", xconf])
+        cleanup.callback(close_child, x)
+        trace(config["expected_ip"], port, x)
+        say("Проверен выход через Xray, IP " + config["expected_ip"] + ".")
+        if check_only:
+            return
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            private_port = reserve.getsockname()[1]
+        password = secrets.token_urlsafe(24)
+        rules_path = folder / "private-routes.json"
+        bootstrap_hosts, vpn_peers = [], set()
+        if private:
+            bootstrap_hosts, vpn_peers, networks = private_profile(private)
+            save(rules_path, private_rules(networks, private))
+        peers = set(provider.get("server_ips", [])) or {
+            str(n.network_address) for n in proxy_peers(upstream)
+        }
+        if not peers:
+            raise RuntimeError("Не удалось определить узел провайдера. Укажи provider.server_ips.")
+        save(folder / "transport.json", sorted(peers | vpn_peers))
+        generated = runtime_config(
+            config, port, private_port, password, rules_path, bootstrap_hosts
+        )
+        save(conf, generated)
+        run([SING, "check", "-c", conf])
+        s.stdin.write(b"S")
+        s.stdin.flush()
+
+        def tun_ready():
+            if s.poll() is not None:
+                raise RuntimeError("sing-box завершился при запуске.")
+            return "172.16.0.1 -->" in output(["/sbin/ifconfig"])
+
+        wait_for(tun_ready, 10, "Не появился TUN sing-box.")
+        tun_if = route_if("172.16.0.2")
+        if not tun_if.startswith("utun"):
+            raise RuntimeError("Не найден интерфейс нового TUN для 172.16.0.2.")
+        direct = bool(config.get("direct_rules"))
+        s.stdin.write(b"B" if direct else b"D")
+        s.stdin.flush()
+        wait_for(system_dns_ready, 8, "macOS не выбрала DNS туннеля. Возвращаю прежний режим.")
+        if direct:
+            interface = physical_uplink()
+            if route_if("9.9.9.9", scope=interface) != interface:
+                raise RuntimeError("Не удалось настроить прямой выход для исключений.")
+        for address in ("9.9.9.9", "2620:fe::fe"):
+            actual = route_if(address)
+            if actual != tun_if:
+                raise RuntimeError(
+                    f"Маршрут к {address}: {actual or 'отсутствует'}. Ожидался {tun_if}."
+                )
+        verify_dns()
+        trace(config["expected_ip"], process=s)
+        say("Готово. Туннель и DNS проверены. Остановка по Ctrl+C.")
+        monitor(folder, private_port, password, rules_path, s, x, private)
+
+
+def check_setup():
+    if not SETTINGS.is_file() or not XCONF.is_file():
+        raise RuntimeError(
+            "Нет настроек. Выполни make init в каталоге проекта и заполни "
+            "~/.config/julis-vpn/settings.json и xray.json по README."
+        )
+    for binary in (XRAY, SING):
+        if not os.access(binary, os.X_OK):
+            raise RuntimeError(f"Не найден {binary}. Проверь установку через brew install xray sing-box.")
+    if "REPLACE_WITH_" in XCONF.read_text():
+        raise ValueError("Замени заглушки в xray.json параметрами выходного сервера по разделу 4 README.")
+    if settings()["expected_ip"] == "203.0.113.10":
+        raise ValueError("Укажи реальный IP выхода в expected_ip файла settings.json.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=["start", "restart", "stop", "check", "dns", "update-rules"],
+        nargs="?",
+        default="start",
+    )
+    action = parser.parse_args().action
+    if os.getuid() == 0:
+        raise RuntimeError(
+            "Запусти команду от своего пользователя. Она сама запросит sudo для TUN."
+        )
+    os.umask(0o077)
+    if action == "dns":
+        verify_dns()
+        return
+    if action == "update-rules":
+        if not SETTINGS.is_file():
+            raise RuntimeError("Выполни make init в каталоге проекта и заполни settings.json.")
+        update_rules(settings().get("direct_rules", []))
+        return
+    if action == "stop" and not BASE.exists():
+        say("Профиль остановлен.")
+        return
+    if action != "stop":
+        check_setup()
+    if action == "restart":
+        # Не останавливаем текущую сессию, если профиль заведомо не готов.
+        config = settings()
+        xray_profile(1080)
+        run([XRAY, "run", "-test", "-config", XCONF], stdout=sp.DEVNULL)
+        ensure_rules(config.get("direct_rules", []))
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, requested_stop)
+    with (BASE / "session.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if action not in ("stop", "restart"):
+                raise RuntimeError("Уже запущено. Для остановки: julis-vpn stop")
+            STOP.touch()
+            say("Останавливаю профиль…")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        STOP.unlink(missing_ok=True)
+        if action == "stop":
+            restore()
+            say("Профиль остановлен.")
+            return
+        if STATE.exists():
+            restore()
+        try:
+            session(action == "check")
+        finally:
+            restore()
+            STOP.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except InterruptedError:
+        pass
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as err:
+        sys.exit(f"julis-vpn: {err}")

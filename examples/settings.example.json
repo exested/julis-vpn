@@ -1,0 +1,9 @@
+{
+  "provider": {
+    "type": "happ",
+    "subscription_id": ""
+  },
+  "expected_ip": "203.0.113.10",
+  "direct_rules": ["geoip-ru", "geosite-vk", "geosite-ozon"],
+  "private_network": null
+}
