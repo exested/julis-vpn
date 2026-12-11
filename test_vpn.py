@@ -10,6 +10,132 @@ from unittest.mock import patch, Mock
 SOURCE = Path(__file__).with_name("julis-vpn")
 
 
+class HappCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.vpn = runpy.run_path(str(SOURCE))["main"].__globals__
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        self.vpn.update(
+            HAPP_CONTENTS=folder,
+            STATE=folder / "restore.json",
+            save=Mock(),
+            quit_happ=Mock(),
+            run=Mock(),
+        )
+        self.binary = folder / "MacOS/Happ"
+        self.binary.parent.mkdir()
+        self.binary.touch(mode=0o700)
+        self.engine = folder / "MacOS/core/xray"
+        self.engine.parent.mkdir()
+        self.engine.touch(mode=0o700)
+        self.bundle = {
+            "CFBundleIdentifier": "com.happ.www",
+            "CFBundleExecutable": "Happ",
+            "CFBundleShortVersionString": "4.8.17",
+            "CFBundleURLTypes": [{"CFBundleURLSchemes": ["happ"]}],
+        }
+        self.original = {"Preferences.lastSubscription": 12}
+
+    def test_reads_only_metadata_and_preferences_for_legacy_and_new_versions(self):
+        vpn = self.vpn
+        configured = {
+            "Preferences.lastSubscription": "fixture",
+            vpn["TUN"]: False,
+            vpn["PROXY"]: 1,
+            vpn["SOCKS_KEY"]: "12001",
+            vpn["HTTP_KEY"]: 12002,
+        }
+        for version, prefs in [("4.8.17", self.original), ("10.0-beta", configured)]:
+            self.bundle["CFBundleShortVersionString"] = version
+            data = [vpn["plistlib"].dumps(obj) for obj in (self.bundle, prefs)]
+            with patch("subprocess.check_output", side_effect=data) as read:
+                self.assertEqual(vpn["happ_compatibility"](), version)
+            info, settings = read.call_args_list
+            self.assertEqual(info.args[0][:5], ["/usr/bin/plutil", "-convert", "xml1", "-o", "-"])
+            self.assertEqual(settings.args[0], ["/usr/bin/defaults", "export", "com.happ", "-"])
+        vpn["run"].assert_not_called()
+        vpn["quit_happ"].assert_not_called()
+        vpn["save"].assert_not_called()
+
+    def test_missing_or_incompatible_app_stops_before_reading_profile(self):
+        self.vpn.update(prefs=Mock())
+        for invalid in (
+            {"CFBundleIdentifier": "com.example.other"},
+            {"CFBundleExecutable": "Other"},
+            {"CFBundleURLTypes": [{"CFBundleURLSchemes": "happ"}]},
+            {"CFBundleURLTypes": [{"CFBundleURLSchemes": ["other"]}]},
+        ):
+            info = self.vpn["plistlib"].dumps({**self.bundle, **invalid})
+            with patch("subprocess.check_output", return_value=info):
+                with self.assertRaisesRegex(RuntimeError, "provider.type=socks5"):
+                    self.vpn["happ_compatibility"]()
+        self.binary.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "provider.type=socks5"):
+            self.vpn["happ_compatibility"]()
+        self.binary.chmod(0o700)
+        self.engine.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "core/xray"):
+            self.vpn["happ_compatibility"]()
+        self.vpn["prefs"].assert_not_called()
+
+    def test_restore_legacy_snapshot_without_selected_subscription(self):
+        vpn = self.vpn
+        state = {
+            "keys": {vpn["TUN"]: None, vpn["PROXY"]: None},
+            "running": False,
+            "connected": False,
+            "happ_tun": False,
+        }
+        vpn["STATE"].write_text(vpn["json"].dumps(state))
+        vpn.update(
+            happ_bundle_version=lambda: "4.8.17",
+            prefs=lambda: {vpn["TUN"]: False},
+            happ_running=lambda: False,
+            socks=lambda port: False,
+            say=Mock(),
+        )
+        vpn["restore"]()
+        vpn["quit_happ"].assert_called_once_with(restoring=True)
+        vpn["run"].assert_called_once_with(["/usr/bin/defaults", "delete", "com.happ", vpn["TUN"]])
+        self.assertFalse(vpn["STATE"].exists())
+
+    def test_missing_subscription_for_standalone_profile_and_restore(self):
+        vpn = self.vpn
+        vpn["prefs"] = lambda: {vpn["TUN"]: False, "Preferences.lastSubscription": ""}
+        self.assertIn(vpn["TUN"], vpn["happ_selection"]({"subscription_id": ""}))
+        with self.assertRaisesRegex(RuntimeError, "subscription_id"):
+            vpn["happ_selection"]({"subscription_id": "123"})
+        vpn["prefs"] = lambda: {"Preferences.lastSubscription": {"unknown": True}}
+        vpn["validated_happ_prefs"](restoring=True)
+
+    def test_unknown_preferences_never_modify_happ_or_expose_profile(self):
+        vpn = self.vpn
+        vpn.update(happ_bundle_version=lambda: "4.8.17")
+        for prefs in (
+            [],
+            {},
+            {"Preferences.lastSubscription": True},
+            {**self.original, vpn["TUN"]: "secret"},
+            {**self.original, vpn["PROXY"]: 2},
+            {**self.original, vpn["SOCKS_KEY"]: "secret"},
+            {**self.original, vpn["SOCKS_KEY"]: False},
+            {**self.original, vpn["HTTP_KEY"]: 0},
+            {**self.original, vpn["HTTP_KEY"]: 65536},
+            {**self.original, vpn["HTTP_KEY"]: 10808},
+            ValueError("secret"),
+            subprocess.TimeoutExpired("secret", 5),
+        ):
+            vpn.update(prefs=Mock(side_effect=[prefs, prefs]))
+            for check in (vpn["happ_compatibility"], vpn["local_happ"]):
+                with self.assertRaisesRegex(RuntimeError, "provider.type=socks5") as error:
+                    check()
+                self.assertNotIn("secret", str(error.exception))
+        vpn["run"].assert_not_called()
+        vpn["quit_happ"].assert_not_called()
+        vpn["save"].assert_not_called()
+
+
 class RoutingTests(unittest.TestCase):
     def setUp(self):
         self.vpn = runpy.run_path(str(SOURCE))["main"].__globals__
@@ -104,6 +230,44 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(config["outbounds"][1]["settings"]["servers"][0]["port"], 1080)
         self.assertEqual(profile.read_bytes(), before)
 
+    def test_bad_chain_rejected_in_preflight_without_starting_happ(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "xray.json"
+            self.vpn.update(
+                SETTINGS=path,
+                XCONF=path,
+                XRAY="/bin/sh",
+                SING="/bin/sh",
+                settings=lambda: {"expected_ip": "192.0.2.1"},
+            )
+            for stream in (None, {"sockopt": None}, {"security": "tls"}):
+                profile = {
+                    "inbounds": [{"protocol": "socks", "listen": "127.0.0.1", "port": 19809}],
+                    "outbounds": [{"streamSettings": stream}],
+                }
+                path.write_text(self.vpn["json"].dumps(profile))
+                with self.assertRaises(ValueError):
+                    self.vpn["check_setup"]()
+
+    def test_external_client_cannot_reuse_temporary_happ_or_xray_port(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            run = folder / "run-test"
+            run.mkdir()
+            state = folder / "restore.json"
+            state.touch()
+            self.vpn.update(BASE=folder, STATE=state, socks=lambda port: True)
+            (run / "xray.json").write_text(
+                '{"inbounds":[{"port":5000}],"outbounds":[{"protocol":"socks",'
+                '"settings":{"servers":[{"address":"127.0.0.1","port":6000}]}}]}'
+            )
+            for port in (5000, 6000):
+                with self.assertRaisesRegex(RuntimeError, "временный порт"):
+                    self.vpn["check_external_restart"](port)
+            self.vpn["check_external_restart"](7000)
+            state.unlink()
+            self.vpn["check_external_restart"](6000)
+
     def test_restart_waits_for_previous_session(self):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
@@ -121,8 +285,9 @@ class RoutingTests(unittest.TestCase):
                 STOP=stop,
                 PF_STATE=folder / "test.pf",
                 STATE=folder / "restore.json",
-                check_setup=Mock(),
-                settings=lambda: {},
+                check_setup=lambda: {"provider": {"type": "socks5", "port": 1080}},
+                socks=lambda port: True,
+                happ_compatibility=Mock(side_effect=AssertionError("unexpected Happ access")),
                 say=Mock(),
                 xray_profile=Mock(),
                 run=Mock(),
@@ -139,6 +304,55 @@ class RoutingTests(unittest.TestCase):
                 self.vpn["main"]()
             self.assertEqual(events, ["released", ("start", False)])
             self.assertFalse(stop.exists())
+
+    def test_incompatible_client_does_not_interrupt_running_session(self):
+        for provider in [
+            {"type": "happ"},
+            {"type": "happ", "subscription_id": "other"},
+            {"type": "socks5", "port": 1080},
+        ]:
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.vpn.update(
+                    BASE=folder,
+                    STOP=folder / "stop.request",
+                    check_setup=lambda: {"provider": provider},
+                    happ_compatibility=Mock(
+                        side_effect=None if "subscription_id" in provider else RuntimeError("Happ")
+                    ),
+                    prefs=lambda: {"Preferences.lastSubscription": "current"},
+                    socks=lambda port: False,
+                    run=Mock(),
+                    restore=Mock(),
+                    session=Mock(),
+                )
+                with (
+                    patch("sys.argv", ["julis-vpn", "restart"]),
+                    patch("os.getuid", return_value=501),
+                    patch("os.umask"),
+                    self.assertRaises(RuntimeError),
+                ):
+                    self.vpn["main"]()
+                self.assertEqual(list(folder.iterdir()), [])
+                for action in ("run", "restore", "session"):
+                    self.vpn[action].assert_not_called()
+
+    def test_manual_dns_requires_soa_of_configured_zone_via_same_tunnel(self):
+        private = {"client": "manual", "domains": ["office.example.org"], "dns": "10.0.0.2"}
+        for zone, interface, expected in [
+            ("", "utun3", False),
+            ("other.example.org", "utun3", False),
+            ("office.example.org", "en0", False),
+            ("office.example.org", "utun3", True),
+        ]:
+            answer = ";; status: NOERROR\n"
+            if zone:
+                answer += f";; ANSWER SECTION:\n{zone}. 30 IN SOA ns.example.org.\n\n"
+            self.vpn.update(
+                output=Mock(side_effect=[" inet 10.0.0.4 --> 10.0.0.1", answer]),
+                route_if=lambda ip: interface,
+            )
+            self.assertEqual(self.vpn["corp_dns_ok"]("utun3", private), expected)
 
     def test_wake_checks_healthy_tunnel_without_restart(self):
         for markers, clock in [([1, 2], [4, 5, 6]), ([None, None], [4, 105, 106])]:
@@ -359,7 +573,8 @@ class RoutingTests(unittest.TestCase):
             state.write_text("original")
             self.vpn.update(
                 STATE=state,
-                prefs=lambda: {},
+                prefs=lambda: {"Preferences.lastSubscription": 12345},
+                happ_bundle_version=Mock(return_value="4.8.17"),
                 say=Mock(),
                 quit_happ=Mock(),
                 checkpoint=Mock(),
@@ -447,11 +662,15 @@ class RoutingTests(unittest.TestCase):
             save=Mock(),
             tun_reply=Mock(side_effect=[b"E", None, b"K"]),
         )
-        with self.assertRaisesRegex(RuntimeError, "sing-box"):
-            self.vpn["sync_guard"](helper, Path("."), ["utun2"])
-        self.assertEqual(helper.guard_tunnels, ["utun1"])
-        helper.stdin.write.assert_called_once_with(b"K")
-        self.vpn["sync_guard"](helper, Path("."), ["utun2", None])
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            with self.assertRaisesRegex(RuntimeError, "sing-box"):
+                self.vpn["sync_guard"](helper, folder, ["utun2"])
+            self.assertFalse((folder / "guard-checked").exists())
+            self.assertEqual(helper.guard_tunnels, ["utun1"])
+            helper.stdin.write.assert_called_once_with(b"K")
+            self.vpn["sync_guard"](helper, folder, ["utun2", None])
+            self.assertTrue((folder / "guard-checked").is_file())
         self.assertEqual(helper.guard_tunnels, ["utun2"])
         self.assertEqual(self.vpn["tun_reply"].call_count, 3)
 
@@ -543,6 +762,127 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(all("-ifscope" in cmd and "64.0.0.0/2" not in cmd for cmd in deleted))
 
 
+class PrivateNetworkTests(unittest.TestCase):
+    def setUp(self):
+        self.vpn = runpy.run_path(str(SOURCE))["main"].__globals__
+        self.vpn["physical_uplink"] = lambda: "en0"
+
+    def settings(self, **fields):
+        config = {
+            "expected_ip": "192.0.2.10",
+            "provider": {"type": "happ"},
+            "private_network": {"domains": ["office.example.org"], "dns": "10.23.0.53", **fields},
+        }
+        source = Mock()
+        source.read_text.return_value = self.vpn["json"].dumps(config)
+        self.vpn["SETTINGS"] = source
+        return self.vpn["settings"]()
+
+    def test_manual_bootstrap_without_openvpn_or_learned_routes(self):
+        config = self.settings(
+            client="manual",
+            subnets=["10.23.4.0/24", "fd00:1234::/48"],
+            server_domains=["vpn.office.example.org"],
+            server_ips=["9.9.9.9", "2620:fe::fe"],
+        )
+        private = config["private_network"]
+        with patch.object(Path, "home", side_effect=AssertionError("unexpected OpenVPN access")):
+            hosts, peers, networks = self.vpn["private_profile"](private)
+        self.assertEqual(hosts, ["vpn.office.example.org"])
+        self.assertEqual(peers, {"9.9.9.9", "2620:fe::fe"})
+        self.assertEqual(networks, {"10.23.4.0/24", "fd00:1234::/48"})
+        routes = self.vpn["private_rules"](networks | {"10.7.0.0/16"}, private)
+        self.assertEqual(set(routes["rules"][0]["ip_cidr"]), networks | {"10.23.0.53/32"})
+        profile = self.vpn["runtime_config"](config, 1234, 1235, "test", "rules", hosts)
+        self.assertEqual(profile["dns"]["rules"][0], {"domain": hosts, "server": "doh"})
+        outbound = [r for r in profile["route"]["rules"] if "outbound" in r]
+        self.assertEqual(outbound[1], {"domain": hosts, "outbound": "direct"})
+        self.assertEqual(outbound[2]["outbound"], "private")
+
+    def test_manual_domains_only(self):
+        private = self.settings(client="manual")["private_network"]
+        self.assertEqual(self.vpn["private_profile"](private), ([], set(), set()))
+        rules = self.vpn["private_rules"](set(), private)
+        self.assertEqual(rules["rules"][0]["ip_cidr"], ["10.23.0.53/32"])
+
+    def test_openvpn_default_merges_only_related_gateways_and_split_routes(self):
+        self.assertEqual(
+            self.settings()["private_network"],
+            {"domains": ["office.example.org"], "dns": "10.23.0.53"},
+        )
+        private = self.settings(
+            subnets=["fd00::/48"], server_ips=["9.9.9.9"], server_domains=["vpn.example.net"]
+        )["private_network"]
+        with (
+            tempfile.TemporaryDirectory() as name,
+            patch.object(Path, "home", return_value=Path(name)),
+        ):
+            folder = Path(name) / "Library/Application Support/OpenVPN Connect"
+            (folder / "profiles").mkdir(parents=True)
+            (folder / "log").mkdir()
+            (folder / "profiles/example.ovpn").write_text(
+                "remote gateway.office.example.org 443\nremote unrelated.example.net 443\n"
+            )
+            (folder / "log/ovpn.log").write_text(
+                "Connecting to [gateway.office.example.org]:443 (1.1.1.1)\n"
+                "[dhcp-option] [DNS] [10.23.0.53]\n"
+                "[route] [10.23.0.0] [255.255.0.0]\n[route] [0.0.0.0] [128.0.0.0]\n"
+                "Connecting to [unrelated.example.net]:443 (8.8.8.8)\n"
+                "[dhcp-option] [DNS] [10.23.0.53]\n"
+                "[route] [10.7.0.0] [255.255.0.0]\n"
+                "Connecting to [gateway.office.example.org]:443 (1.1.1.1)\n"
+                "[dhcp-option] [DNS] [10.23.0.53]\n"
+                "[route] [0.0.0.0] [192.0.0.0]\n[route] [64.0.0.0] [192.0.0.0]\n"
+            )
+            hosts, peers, networks = self.vpn["private_profile"](private)
+        self.assertEqual(hosts, ["gateway.office.example.org", "vpn.example.net"])
+        self.assertEqual(peers, {"1.1.1.1", "9.9.9.9"})
+        self.assertEqual(networks, {"10.23.0.0/16", "fd00::/48"})
+
+    def test_invalid_manual_exceptions(self):
+        for field, value in [
+            ("client", "other"),
+            ("server_ips", "9.9.9.9"),
+            ("server_ips", ["10.1.0.1"]),
+            ("server_ips", ["ff02::1"]),
+            ("server_ips", ["2620:fe::fe%en0"]),
+            ("server_domains", ["*.example.org"]),
+            ("server_domains", ["https://example.org"]),
+            ("server_domains", ["9.9.9.9"]),
+            ("subnets", ["10.1.0.1"]),
+            ("subnets", ["10.1.0.1/16"]),
+            ("subnets", ["0.0.0.0/0"]),
+            ("subnets", ["8000::/1"]),
+            ("subnets", ["0.0.0.0/2", "64.0.0.0/2"]),
+        ]:
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                self.settings(**{"client": "manual", field: value})
+
+    def test_dns_route_must_use_a_separate_split_tunnel(self):
+        private = self.settings(client="manual")["private_network"]
+        self.vpn["route_if"] = lambda dns: "utun3"
+        for inet, inet6, address, expected in [
+            ("10.23.0/24 link#4 U utun3", "default fe80::1 UGcIg utun3", "10.1.1.2", "utun3"),
+            ("10.23/16 link#4 U utun3", "", "172.16.0.1", None),
+            ("10.23/16 link#4 U utun3", "", "169.254.10.2", None),
+            ("10.23/16 link#4 U utun4", "", "10.1.1.2", None),
+            ("10.23/16 link#4 U utun3\ndefault link#4 UG utun3", "", "10.1.1.2", None),
+            ("10.23/16 link#4 U utun3\n128/1 link#4 U utun3", "", "10.1.1.2", None),
+            ("10.23/16 link#4 U utun3", "default link#4 UG utun3", "10.1.1.2", "utun3"),
+            (
+                "10.23/16 link#4 U utun3",
+                "::/2 link#4 U utun3\n4000::/2 link#4 U utun3",
+                "10.1.1.2",
+                None,
+            ),
+            ("10.23/16 link#4 U utun3", "::/1 link#4 U utun3", "10.1.1.2\n inet6 fd00::1", None),
+        ]:
+            with self.subTest(inet=inet, inet6=inet6, address=address):
+                outputs = {"utun3": f"inet {address} -->", "inet": inet, "inet6": inet6}
+                self.vpn["output"] = lambda args: outputs[args[-1]]
+                self.assertEqual(self.vpn["corporate_interface"](private), expected)
+
+
 class GuardTests(unittest.TestCase):
     def setUp(self):
         self.vpn = runpy.run_path(str(SOURCE))["main"].__globals__
@@ -555,6 +895,7 @@ class GuardTests(unittest.TestCase):
         self.ns["PFSTATE"] = str(self.marker)
         self.anchor = self.ns["ANCHOR"]
         self.loaded = ""
+        self.retained_anchor = ""
         self.calls = []
         self.root_rules = 'anchor "com.apple/*" all'
         self.ns.update(pf=self.pf, probe_pf=Mock(), drop_old_states=Mock())
@@ -569,18 +910,21 @@ class GuardTests(unittest.TestCase):
         if args == ("-sr",):
             return self.root_rules
         if args == ("-a", "com.apple", "-s", "Anchors"):
-            return self.anchor if self.loaded else ""
+            return self.anchor if self.loaded else self.retained_anchor
         if args == ("-E",):
             return "Token : 123456"
         if args == ("-s", "info"):
             return "Status: Enabled"
         if args == ("-a", self.anchor, "-sr"):
             return self.loaded
-        if args == ("-a", self.anchor, "-f", "-"):
+        if args == ("-a", self.anchor, "-R", "-o", "none", "-f", "-"):
             self.loaded = rules
         elif args == ("-a", self.anchor, "-F", "rules"):
             self.loaded = ""
-        elif args not in (("-n", "-a", self.anchor, "-f", "-"), ("-X", "123456")):
+        elif args not in (
+            ("-n", "-a", self.anchor, "-R", "-o", "none", "-f", "-"),
+            ("-X", "123456"),
+        ):
             self.fail(f"unexpected pf command {args}")
         return ""
 
@@ -620,6 +964,35 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.loaded, "")
         self.assertEqual(self.calls[-1], ("-X", "123456"))
 
+    def test_restart_reuses_empty_pf_anchor_after_stop(self):
+        for retained in ("", "  000.julis-vpn\n", "  " + self.anchor + "\n"):
+            self.retained_anchor = retained
+            guard = self.ns["Guard"]()
+            guard.apply(self.folder)
+            self.assertIn("julis-lock", self.loaded)
+            self.assertTrue(self.marker.exists())
+            guard.release()
+            self.assertFalse(self.marker.exists())
+            self.assertEqual(self.loaded, "")
+        self.assertEqual(self.calls.count(("-E",)), 3)
+        self.assertEqual(self.calls.count(("-X", "123456")), 3)
+        self.assertEqual(self.ns["probe_pf"].call_count, 3)
+
+    def test_anchor_name_and_pf_warnings_are_not_rules(self):
+        self.retained_anchor = "com.apple/000.julis-vpn-other\n"
+        self.assertFalse(self.ns["has_anchor"]())
+        exec(self.vpn["PF_CODE"], self.ns)
+        with patch(
+            "subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, "  " + self.anchor + "\n", "warning"),
+                subprocess.CompletedProcess([], 0, "\n", "warning"),
+                subprocess.CompletedProcess([], 0, "", "Token : 123456"),
+            ],
+        ):
+            self.assertEqual(self.ns["anchor_rules"](), "")
+            self.assertIn("Token : 123456", self.ns["pf"]("-E"))
+
     def test_existing_anchor_is_never_replaced(self):
         self.loaded = "foreign rule"
         with self.assertRaises(RuntimeError):
@@ -628,7 +1001,42 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertEqual(self.loaded, "foreign rule")
 
-    def private_interface_cycle(self, dns_ok):
+    def test_external_replacement_during_session_is_not_changed_or_flushed(self):
+        guard = self.ns["Guard"]()
+        guard.apply(self.folder)
+        self.addCleanup(guard.record.close)
+        self.loaded = 'block out all label "julis-lock-other"'
+        with self.assertRaises(self.ns["AnchorOccupied"]):
+            guard.apply(self.folder)
+        guard.isolate()
+        guard.release()
+        self.assertEqual(self.loaded, 'block out all label "julis-lock-other"')
+        self.assertNotIn(("-a", self.anchor, "-F", "rules"), self.calls)
+        self.assertEqual(self.calls[-1], ("-X", "123456"))
+
+    def test_failed_rule_read_never_overwrites_anchor(self):
+        self.retained_anchor = self.anchor
+        self.ns["pf"] = Mock(
+            side_effect=[self.root_rules, "", self.anchor, RuntimeError("PF read")]
+        )
+        with self.assertRaisesRegex(RuntimeError, "PF read"):
+            self.ns["Guard"]().apply(self.folder)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.ns["pf"].call_count, 4)
+
+    def test_conflict_reported_without_losing_control_channel(self):
+        helper = Mock()
+        self.vpn.update(
+            checkpoint=Mock(),
+            save=Mock(),
+            uplink_details=lambda: ("en0", "192.0.2.1", "192.0.2.2"),
+            tun_reply=Mock(return_value=b"C"),
+        )
+        with self.assertRaisesRegex(self.vpn["SupervisorLost"], "уже есть правила PF"):
+            self.vpn["sync_guard"](helper, self.folder, [])
+        self.assertFalse((self.folder / "guard-checked").exists())
+
+    def private_interface_cycle(self, dns_ok, second=None, woke=False):
         helper = Mock(guard_tun="utun1", guard_tunnels=["utun1"], guard_probe=None)
         xray = Mock()
         xray.poll.side_effect = [None, None, 1]
@@ -645,11 +1053,13 @@ class GuardTests(unittest.TestCase):
         self.vpn.update(
             checkpoint=Mock(),
             tun_reply=lambda p: None,
-            wake_marker=lambda: 1,
+            wake_marker=Mock(side_effect=[1, 1, 2 if woke else 1]),
+            stable_network=lambda process: "wifi",
+            verify_tunnel=Mock(),
             network_snapshot=lambda: "wifi",
             system_dns_ready=lambda: True,
-            corporate_interface=Mock(side_effect=["utun3", None]),
-            corp_dns_ok=lambda *args: dns_ok,
+            private_connection=Mock(side_effect=[("utun3", "10.0.0.4"), second]),
+            corp_dns_ok=Mock(return_value=dns_ok),
             save=Mock(),
             run=Mock(),
             launch=Mock(return_value=relay),
@@ -660,11 +1070,19 @@ class GuardTests(unittest.TestCase):
             sync_guard=sync,
         )
         config = {"kill_switch": True, "private_network": {"dns": "10.0.0.2"}}
-        with patch("time.monotonic", return_value=0) as clock, patch(
-            "time.sleep", side_effect=lambda _: setattr(clock, "return_value", 5)
+        with (
+            patch("time.monotonic", return_value=0) as clock,
+            patch("time.sleep", side_effect=lambda _: setattr(clock, "return_value", 5)),
         ):
             self.vpn["monitor"](self.folder, 1, "", rules, helper, xray, config, "wifi")
         return seen, relay
+
+    def test_private_dns_rechecked_after_wake_or_same_interface_with_new_address(self):
+        for woke, address in [(True, "10.0.0.4"), (False, "10.0.0.5")]:
+            seen, _ = self.private_interface_cycle(True, ("utun3", address), woke)
+            self.assertEqual(self.vpn["corp_dns_ok"].call_count, 2)
+            self.assertEqual(seen[-2], (["utun1"], ("utun3", "10.0.0.2")))
+            self.assertEqual(seen[-1], (["utun1", "utun3"], None))
 
     def test_failed_private_dns_never_allows_the_whole_interface(self):
         seen, _ = self.private_interface_cycle(False)
@@ -725,13 +1143,172 @@ ALL udp 2001:db8::1[9001] -> 2001:db8::5[853]"""
             text.endswith('block drop out quick all ! tagged JULIS_OK label "julis-lock"\n')
         )
         if Path("/sbin/pfctl").exists():
-            subprocess.run(
-                ["/sbin/pfctl", "-n", "-a", self.anchor, "-f", "-"],
+            parsed = subprocess.run(
+                ["/sbin/pfctl", "-nv", "-a", self.anchor, "-R", "-o", "none", "-f", "-"],
                 input=text,
                 text=True,
                 capture_output=True,
                 check=True,
             )
+            self.assertIn('label "julis-lock"', parsed.stdout)
+            self.assertIn('label "julis-probe"', parsed.stdout)
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        self.vpn = runpy.run_path(str(SOURCE))["doctor"].__globals__
+        self.config = {
+            "provider": {"type": "socks5", "port": 1080},
+            "expected_ip": "192.0.2.27",
+            "private_network": {
+                "client": "manual",
+                "domains": ["private.example.org"],
+                "dns": "10.0.0.2",
+            },
+        }
+        source = (SOURCE.parent / "examples/xray.example.json").read_text()
+        profile = Mock()
+        profile.read_text.return_value = source.replace("REPLACE_WITH_", "TEST_")
+        self.messages = []
+        self.vpn.update(
+            settings=lambda: self.config,
+            BASE=Mock(glob=Mock(return_value=[])),
+            XCONF=profile,
+            XRAY="/bin/sh",
+            SING="/bin/sh",
+            PF_STATE=Mock(exists=Mock(return_value=False)),
+            doctor_session_active=Mock(return_value=False),
+            socks=Mock(return_value=False),
+            corporate_interface=Mock(return_value=None),
+            route_if=Mock(return_value="utun2"),
+            system_dns_ready=Mock(return_value=True),
+            say=self.messages.append,
+        )
+        for name in (
+            "select_xray_port",
+            "launch",
+            "update_rules",
+            "trace",
+            "corp_dns_ok",
+            "verify_dns",
+        ):
+            forbidden = Mock()
+            self.vpn[name] = forbidden
+            self.addCleanup(forbidden.assert_not_called)
+
+    def diagnose(self, expected):
+        self.assertEqual(self.vpn["doctor"](), expected, self.messages)
+        text = "\n".join(self.messages)
+        for secret in (
+            "192.0.2.27",
+            "private.example.org",
+            "10.0.0.2",
+            "/private/",
+            "secret-token",
+        ):
+            self.assertNotIn(secret, text)
+        return text
+
+    def test_idle_vpn_and_offline_private_network_are_normal(self):
+        with patch("subprocess.run") as command:
+            text = self.diagnose(0)
+        command.assert_not_called()
+        self.assertIn("остановлен", text)
+        self.assertIn("частная сеть не обнаружена", text)
+        self.vpn["route_if"].assert_not_called()
+        self.vpn["system_dns_ready"].assert_not_called()
+
+    def test_active_vpn_requires_dns_and_both_routes(self):
+        self.vpn["doctor_session_active"].return_value = True
+        self.vpn["socks"].return_value = True
+        self.vpn["route_if"].side_effect = ["utun2", "utun2", "en0"]
+        self.vpn["system_dns_ready"].return_value = False
+        text = self.diagnose(1)
+        self.assertIn("[OK] Контрольный маршрут IPv4", text)
+        self.assertIn("[Ошибка] Маршрут IPv6", text)
+        self.assertIn("[Ошибка] Системный DNS", text)
+
+    def test_diagnostics_redact_client_and_profile_errors(self):
+        self.config["provider"] = {"type": "happ"}
+        failure = ValueError("/private/secret-token private.example.org")
+        self.vpn["XCONF"].read_text.side_effect = failure
+        self.vpn.update(happ_compatibility=lambda: "1.0", happ_selection=Mock(side_effect=failure))
+        text = self.diagnose(1)
+        self.assertIn("профиль Xray", text)
+        self.assertIn("подписку", text)
+        self.vpn["socks"].assert_not_called()
+
+    def test_happ_version_and_socks_fallback_do_not_disclose_untrusted_text(self):
+        self.config["provider"] = {"type": "happ"}
+        self.vpn.update(
+            happ_compatibility=Mock(side_effect=["1.2.3", "secret-token", ValueError("/private/")]),
+            happ_selection=lambda provider: {},
+        )
+        self.assertIn("Happ 1.2.3", self.diagnose(0))
+        self.diagnose(0)
+        self.assertIn("provider.type=socks5", self.diagnose(1))
+
+    def test_stale_record_requires_explicit_unlock(self):
+        self.vpn["PF_STATE"].exists.return_value = True
+        with patch("subprocess.run") as command:
+            self.assertIn("julis-vpn unlock", self.diagnose(1))
+        command.assert_not_called()
+
+    def test_running_with_unreadable_pf_never_claims_protection(self):
+        self.config["kill_switch"] = True
+        self.vpn["doctor_session_active"].return_value = True
+        self.vpn["socks"].return_value = True
+        self.vpn["PF_STATE"].exists.return_value = True
+        with patch("subprocess.run", side_effect=PermissionError("secret-token")) as command:
+            text = self.diagnose(0)
+        self.assertEqual(command.call_args.args[0], ["/sbin/pfctl", "-s", "info"])
+        self.assertTrue(command.call_args.kwargs["capture_output"])
+        self.assertIn("не подтверждена", text)
+        self.assertNotIn("[OK] PF", text)
+
+    def test_only_one_recent_helper_check_is_reported_as_historical(self):
+        self.vpn["doctor_session_active"].return_value = True
+        self.vpn["socks"].return_value = True
+        self.vpn["PF_STATE"].exists.return_value = True
+        self.vpn["doctor_pf_rules"] = Mock(side_effect=PermissionError("/private/secret-token"))
+
+        def mark(age):
+            path = Mock()
+            path.parent.is_symlink.return_value = path.is_symlink.return_value = False
+            path.is_file.return_value = True
+            path.stat.return_value = Mock(st_size=0, st_mtime=100 - age)
+            return path
+
+        cases = [([0], True), ([45, 80], True), ([46], False), ([-1], False), ([1, 2], False)]
+        for ages, recent in cases:
+            with self.subTest(ages=ages), patch("time.time", return_value=100):
+                self.messages.clear()
+                self.vpn["BASE"].glob.return_value = [mark(age) for age in ages]
+                text = self.diagnose(0)
+                self.assertEqual("последние 45 секунд" in text, recent)
+                self.assertIn("не подтверждена", text)
+                self.assertNotIn("[OK] PF", text)
+
+    def test_readable_pf_checks_the_hook_and_the_rule_without_printing_them(self):
+        self.vpn["doctor_session_active"].return_value = True
+        self.vpn["socks"].return_value = True
+        self.vpn["PF_STATE"].exists.return_value = True
+        status = Mock(stdout="Status: Enabled")
+        hook = Mock(stdout='anchor "com.apple/*" all')
+        rule = Mock(stdout='block drop out quick all label "julis-lock"\nsecret-token')
+        with patch("subprocess.run", side_effect=[status, hook, rule]):
+            self.assertIn("[OK] PF", self.diagnose(0))
+        with patch("subprocess.run", side_effect=[status, Mock(stdout="other")]):
+            self.assertIn("неактивно", self.diagnose(1))
+
+    def test_running_with_disabled_pf_or_missing_record_is_an_error(self):
+        self.config["kill_switch"] = True
+        self.vpn["doctor_session_active"].return_value = True
+        self.vpn["socks"].return_value = True
+        self.assertIn("запись отсутствует", self.diagnose(1))
+        self.vpn["PF_STATE"].exists.return_value = True
+        with patch("subprocess.run", return_value=Mock(stdout="Status: Disabled")):
+            self.assertIn("неактивно", self.diagnose(1))
 
 
 if __name__ == "__main__":
