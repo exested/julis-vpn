@@ -1474,6 +1474,15 @@ def select_xray_port(preferred):
     return preferred
 
 
+def wait_for_xray(process, port):
+    def ready():
+        if process.poll() is not None:
+            raise RuntimeError(f"Xray завершился при запуске на порту {port}.")
+        return socks(port)
+
+    wait_for(ready, 5, f"Локальный SOCKS5 Xray на порту {port} не отвечает.")
+
+
 def private_rules(networks, private):
     if private.get("client") == "manual":
         networks = set(private.get("subnets", []))
@@ -1822,6 +1831,8 @@ def run_session(folder, config, supervisor):
                 if config.get("kill_switch"):
                     supervisor.guard_folder = folder
                     sync_guard(supervisor, folder, [])
+                    if recovering:
+                        wait_for_xray(x, port)
                 start_tun(supervisor, config)
                 if config.get("kill_switch"):
                     supervisor.protected = True
@@ -1841,6 +1852,9 @@ def run_session(folder, config, supervisor):
             except (RuntimeError, OSError, sp.SubprocessError) as err:
                 if not recovering:
                     raise
+                if config.get("kill_switch"):
+                    # Помощник снимет DNS и маршруты TUN, сохранив фильтр PF.
+                    pause_tun(supervisor)
                 seconds = (3, 6, 12, 24, 48, 60)[min(failures, 5)]
                 failures += 1
                 say(f"VPN не подтверждён. {err} Повтор через {seconds} с.")

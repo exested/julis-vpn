@@ -5,7 +5,7 @@ import runpy
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import call, patch, Mock
 
 SOURCE = Path(__file__).with_name("julis-vpn")
 
@@ -551,6 +551,52 @@ class RoutingTests(unittest.TestCase):
                 self.vpn["run_session"](folder, config, "helper")
         self.vpn["pause_tun"].assert_not_called()
         self.assertEqual(pauses, [3, 6, 12, 24, 48, 60, 60])
+
+    def test_guarded_recovery_checks_xray_and_pauses_failed_tun_before_backoff(self):
+        helper, xray, events = Mock(), Mock(), Mock()
+        xray.poll.return_value = None
+        events.socks.side_effect = [True, True]
+        events.start_tun.side_effect = [None, RuntimeError("DNS"), None]
+        events.monitor.side_effect = ["wifi changed", InterruptedError()]
+        self.vpn.update(
+            checkpoint=Mock(),
+            say=Mock(),
+            stable_network=Mock(),
+            network_snapshot=lambda: "wifi",
+            upstream_port=Mock(return_value=1234),
+            xray_profile=lambda upstream: ({}, 4321),
+            trace=Mock(),
+            launch=Mock(return_value=xray),
+            prepare_tun=Mock(),
+            sync_guard=events.sync_guard,
+            socks=events.socks,
+            pause_tun=events.pause_tun,
+            start_tun=events.start_tun,
+            monitor=events.monitor,
+            delay=events.delay,
+            close_child=events.close_child,
+        )
+        config = {"provider": {"type": "happ"}, "expected_ip": "192.0.2.4", "kill_switch": True}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.vpn["BASE"] = folder
+            with self.assertRaises(InterruptedError):
+                self.vpn["run_session"](folder, config, helper)
+
+        calls = events.mock_calls
+        self.assertEqual(events.socks.call_count, 2)
+        i = calls.index(call.socks(4321))
+        self.assertEqual(
+            calls[i - 1 : i + 5],
+            [
+                call.sync_guard(helper, folder, []),
+                call.socks(4321),
+                call.start_tun(helper, config),
+                call.pause_tun(helper),
+                call.delay(3),
+                call.close_child(xray),
+            ],
+        )
 
     def test_failed_wake_verification_requests_recovery(self):
         xray = Mock()
