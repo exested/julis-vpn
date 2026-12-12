@@ -5,7 +5,7 @@ import runpy
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import call, patch, Mock
+from unittest.mock import ANY, Mock, call, patch
 
 SOURCE = Path(__file__).with_name("julis-vpn")
 
@@ -289,7 +289,8 @@ class RoutingTests(unittest.TestCase):
                 socks=lambda port: True,
                 happ_compatibility=Mock(side_effect=AssertionError("unexpected Happ access")),
                 say=Mock(),
-                xray_profile=Mock(),
+                xray_profile=Mock(return_value=({}, 4321)),
+                check_tun_config=Mock(),
                 run=Mock(),
                 session=lambda check: events.append(("start", check)),
                 restore=Mock(),
@@ -304,6 +305,39 @@ class RoutingTests(unittest.TestCase):
                 self.vpn["main"]()
             self.assertEqual(events, ["released", ("start", False)])
             self.assertFalse(stop.exists())
+
+    def test_restart_rejects_bad_sing_config_before_stop(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.vpn.update(
+                BASE=folder, STOP=folder / "stop.request",
+                check_setup=lambda: {"provider": {"type": "socks5", "port": 1080}},
+                socks=lambda port: True, xray_profile=Mock(return_value=({}, 4321)),
+                run=Mock(), check_tun_config=Mock(side_effect=RuntimeError("sing-box")),
+            )
+            with (
+                patch("sys.argv", ["julis-vpn", "restart"]),
+                patch("os.getuid", return_value=501),
+                patch("os.umask"),
+                patch("fcntl.flock") as lock,
+                self.assertRaisesRegex(RuntimeError, "sing-box"),
+            ):
+                self.vpn["main"]()
+            lock.assert_not_called()
+            self.assertEqual(list(folder.iterdir()), [])
+
+    def test_invalid_provider_peers_rejected_for_both_clients(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "settings.json"
+            self.vpn["SETTINGS"] = path
+            for client in ("happ", "socks5"):
+                for peers in (None, "1.1.1.1", [123], ["10.0.0.1"], ["ff02::1"]):
+                    provider = {"type": client, "port": 1080, "server_ips": peers}
+                    path.write_text(self.vpn["json"].dumps(
+                        {"expected_ip": "192.0.2.1", "provider": provider}
+                    ))
+                    with self.assertRaises(ValueError):
+                        self.vpn["settings"]()
 
     def test_incompatible_client_does_not_interrupt_running_session(self):
         for provider in [
@@ -510,7 +544,7 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 self.vpn["session"](False)
         self.vpn["authorize_tun"].assert_called_once()
-        self.assertEqual(self.vpn["pause_tun"].call_count, 2)
+        self.assertEqual(self.vpn["pause_tun"].call_count, 3)
         self.vpn["delay"].assert_called_once_with(3)
         self.assertEqual(self.vpn["start_tun"].call_count, 3)
         self.assertEqual(self.vpn["monitor"].call_count, 2)
@@ -552,10 +586,43 @@ class RoutingTests(unittest.TestCase):
         self.vpn["pause_tun"].assert_not_called()
         self.assertEqual(pauses, [3, 6, 12, 24, 48, 60, 60])
 
-    def test_guarded_recovery_checks_xray_and_pauses_failed_tun_before_backoff(self):
+    def test_dig_no_response_is_distinct_from_other_errors(self):
+        self.vpn.update(system_dns_ready=lambda: True)
+        for code, error in [(9, self.vpn["TunnelDNSTimeout"]), (1, subprocess.CalledProcessError)]:
+            self.vpn["output"] = Mock(side_effect=subprocess.CalledProcessError(code, "dig"))
+            with self.assertRaises(error):
+                self.vpn["verify_dns"]()
+
+    def test_first_guarded_dns_timeout_restarts_only_tun_once(self):
+        events = Mock()
+        config = {"expected_ip": "192.0.2.4"}
+        timeout = self.vpn["TunnelDNSTimeout"]("DNS")
+        self.vpn.update(
+            wait_for_xray=events.ready, trace=events.trace, say=Mock(),
+            start_tun=events.start, pause_tun=events.pause,
+        )
+        probe = [
+            call.ready("x", 4321),
+            call.trace(config["expected_ip"], 4321, "x", timeout=12),
+            call.start("helper", config),
+        ]
+        for last in (None, timeout):
+            events.reset_mock()
+            events.start.side_effect = [timeout, last]
+            args = ("helper", config, "x", 4321, False)
+            if last:
+                with self.assertRaises(type(timeout)):
+                    self.vpn["start_guarded_tun"](*args)
+            else:
+                self.vpn["start_guarded_tun"](*args)
+            pause = [call.pause("helper")]
+            self.assertEqual(events.mock_calls, probe + pause + probe + (pause if last else []))
+
+    def test_guarded_recovery_checks_exit_before_starting_tun(self):
         helper, xray, events = Mock(), Mock(), Mock()
         xray.poll.return_value = None
-        events.socks.side_effect = [True, True]
+        events.socks.return_value = True
+        events.trace.side_effect = [None, None, RuntimeError("Выходной IP не подтверждён"), None, None]
         events.start_tun.side_effect = [None, RuntimeError("DNS"), None]
         events.monitor.side_effect = ["wifi changed", InterruptedError()]
         self.vpn.update(
@@ -565,7 +632,7 @@ class RoutingTests(unittest.TestCase):
             network_snapshot=lambda: "wifi",
             upstream_port=Mock(return_value=1234),
             xray_profile=lambda upstream: ({}, 4321),
-            trace=Mock(),
+            trace=events.trace,
             launch=Mock(return_value=xray),
             prepare_tun=Mock(),
             sync_guard=events.sync_guard,
@@ -584,16 +651,36 @@ class RoutingTests(unittest.TestCase):
                 self.vpn["run_session"](folder, config, helper)
 
         calls = events.mock_calls
-        self.assertEqual(events.socks.call_count, 2)
-        i = calls.index(call.socks(4321))
+        recovery_probe = call.trace(config["expected_ip"], 4321, xray, timeout=12)
+        self.assertEqual(calls.count(recovery_probe), 4)
+        monitor = call.monitor(
+            folder, ANY, ANY, folder / "private-routes.json", helper, xray, config, "wifi"
+        )
+        i = calls.index(monitor)
         self.assertEqual(
-            calls[i - 1 : i + 5],
+            calls[i + 1 :],
             [
+                call.pause_tun(helper),
+                call.close_child(xray),
                 call.sync_guard(helper, folder, []),
                 call.socks(4321),
-                call.start_tun(helper, config),
+                recovery_probe,
                 call.pause_tun(helper),
                 call.delay(3),
+                call.close_child(xray),
+                call.sync_guard(helper, folder, []),
+                call.socks(4321),
+                recovery_probe,
+                call.start_tun(helper, config),
+                call.pause_tun(helper),
+                call.delay(6),
+                call.close_child(xray),
+                call.sync_guard(helper, folder, []),
+                call.socks(4321),
+                recovery_probe,
+                call.start_tun(helper, config),
+                monitor,
+                call.pause_tun(helper, stopping=True),
                 call.close_child(xray),
             ],
         )

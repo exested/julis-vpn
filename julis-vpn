@@ -55,9 +55,11 @@ def settings():
             raise ValueError("Для локального SOCKS5 нужен порт от 1 до 65535.")
         if provider.get("host", "127.0.0.1") != "127.0.0.1":
             raise ValueError("Поддерживается локальный SOCKS5 на 127.0.0.1.")
-        for peer in provider.get("server_ips", []):
-            if not ipaddress.ip_address(peer).is_global:
-                raise ValueError("В server_ips нужны публичные IP узлов провайдера.")
+    if "server_ips" in provider:
+        peers = provider["server_ips"]
+        if not isinstance(peers, list) or not all(isinstance(p, str) for p in peers):
+            raise ValueError("В provider.server_ips укажи список публичных IP.")
+        provider["server_ips"] = [gateway_ip(p, "provider") for p in peers]
     data["expected_ip"] = str(ipaddress.ip_address(data.get("expected_ip", "")))
     rules = data.get("direct_rules", [])
     if (
@@ -139,10 +141,19 @@ def system_dns_ready():
     return False
 
 
+class TunnelDNSTimeout(RuntimeError):
+    pass
+
+
 def verify_dns():
     if not system_dns_ready():
         raise RuntimeError(f"Системный DNS macOS не переключился на {DNS_IP}.")
-    reply = output(["/usr/bin/dig", "+tries=1", "+time=4", "@" + DNS_IP, "example.com", "A"])
+    try:
+        reply = output(["/usr/bin/dig", "+tries=1", "+time=4", "@" + DNS_IP, "example.com", "A"])
+    except (sp.CalledProcessError, sp.TimeoutExpired) as err:
+        if isinstance(err, sp.CalledProcessError) and err.returncode != 9:
+            raise
+        raise TunnelDNSTimeout(f"DNS туннеля {DNS_IP} не ответил на запрос example.com.") from err
     if "status: NOERROR" not in reply or not re.search(r"IN\s+A\s+\d", reply):
         raise RuntimeError("DNS sing-box не вернул адрес example.com.")
     say("Системный DNS → sing-box → DNS over HTTPS через Xray.")
@@ -496,10 +507,10 @@ def gateway_domain(host):
     )
 
 
-def gateway_ip(value):
+def gateway_ip(value, section="private_network"):
     ip = ipaddress.ip_address(value)
     if not ip.is_global or ip.is_multicast or ip.is_reserved or "%" in value:
-        raise ValueError("В private_network.server_ips нужны публичные IP шлюзов.")
+        raise ValueError(f"В {section}.server_ips нужны публичные IP шлюзов.")
     return str(ip)
 
 
@@ -1338,12 +1349,13 @@ def unlock():
         say("Kill Switch снят.")
 
 
-def pause_tun(process):
+def pause_tun(process, stopping=False):
     tun_command(process, b"P")
     # E может прийти перед P, если sing-box уже завершился сам.
     deadline = time.monotonic() + 16
     while time.monotonic() < deadline:
-        checkpoint()
+        if not stopping:
+            checkpoint()
         if tun_reply(process, 0.25) == b"P":
             return
     raise SupervisorLost("Не удалось дождаться остановки предыдущего TUN.")
@@ -1758,7 +1770,7 @@ def start_tun(process, config):
     verify_tunnel(process, config)
 
 
-def prepare_tun(folder, config, upstream, port, private_port, password, rules_path):
+def check_tun_config(folder, config, port, private_port, password, rules_path):
     private = config.get("private_network")
     bootstrap_hosts, vpn_peers = [], set()
     if private:
@@ -1766,6 +1778,14 @@ def prepare_tun(folder, config, upstream, port, private_port, password, rules_pa
         if rules_path.exists():
             networks.update(json.loads(rules_path.read_text())["rules"][0]["ip_cidr"])
         save(rules_path, private_rules(networks, private))
+    conf = folder / "sing-box.json"
+    save(conf, runtime_config(config, port, private_port, password, rules_path, bootstrap_hosts))
+    run([SING, "check", "-c", conf])
+    return vpn_peers
+
+
+def prepare_tun(folder, config, upstream, port, private_port, password, rules_path):
+    vpn_peers = check_tun_config(folder, config, port, private_port, password, rules_path)
     peers = set(config["provider"].get("server_ips", [])) or {
         str(n.network_address) for n in proxy_peers(upstream)
     }
@@ -1776,13 +1796,33 @@ def prepare_tun(folder, config, upstream, port, private_port, password, rules_pa
     if not peers:
         raise RuntimeError("Не удалось определить узел провайдера. Укажи provider.server_ips.")
     save(transport, sorted(peers | vpn_peers))
-    conf = folder / "sing-box.json"
-    save(conf, runtime_config(config, port, private_port, password, rules_path, bootstrap_hosts))
-    run([SING, "check", "-c", conf])
+
+
+def start_guarded_tun(supervisor, config, xray, port, recovering):
+    # При первом запуске действие PF уже могло изменить доступность провайдера.
+    # При восстановлении повторы с задержкой выполняет внешний цикл.
+    for attempt in range(2):
+        wait_for_xray(xray, port)
+        say("Проверяю выход через Xray с включённым Kill Switch до запуска TUN…")
+        trace(config["expected_ip"], port, xray, timeout=12)
+        try:
+            start_tun(supervisor, config)
+            return
+        except (InterruptedError, SupervisorLost):
+            raise
+        except (RuntimeError, OSError, sp.SubprocessError) as err:
+            if recovering:
+                raise
+            # Откат первого запуска должен завершиться до закрытия Xray.
+            pause_tun(supervisor)
+            if attempt or not isinstance(err, TunnelDNSTimeout):
+                raise
+            say(f"{err} Перезапускаю TUN один раз. Kill Switch остаётся включён.")
 
 
 def run_session(folder, config, supervisor):
     provider = config["provider"]
+    guarded = config.get("kill_switch")
     rules_path = folder / "private-routes.json"
     recovering = False
     failures = 0
@@ -1800,10 +1840,11 @@ def run_session(folder, config, supervisor):
                 # На первом повторе используем уже запущенный Happ. Если он не
                 # отвечает, перезапускаем его, не перезаписывая состояние до VPN.
                 if recovering and not fast:
-                    # При недоступном внешнем клиенте не снимаем работающий TUN только ради ожидания.
+                    # Без PF оставляем старый TUN на месте, пока внешний SOCKS5 недоступен.
                     if provider["type"] == "socks5" and not socks(provider["port"]):
                         raise RuntimeError("Ожидаю внешний SOCKS5-клиент.")
-                    pause_tun(supervisor)
+                    if not guarded:
+                        pause_tun(supervisor)
                 upstream = upstream_port(provider, supervisor is None or fast)
                 profile, port = xray_profile(upstream)
                 xconf = folder / "xray.json"
@@ -1812,7 +1853,7 @@ def run_session(folder, config, supervisor):
                 cycle.callback(close_child, x)
                 if not recovering:
                     trace(config["expected_ip"], port, x)
-                elif not fast and not config.get("kill_switch"):
+                elif not fast and not guarded:
                     trace(config["expected_ip"], port, x, timeout=12)
                 if supervisor is None:
                     say("Проверен выход через Xray, IP " + config["expected_ip"] + ".")
@@ -1825,18 +1866,17 @@ def run_session(folder, config, supervisor):
                 if network is None:
                     raise RuntimeError("Нет подключения к физической сети.")
                 prepare_tun(folder, config, upstream, port, private_port, password, rules_path)
-                # На первом повторе старые маршруты остаются до готовности нового конфига.
-                if fast:
+                # Без PF на первом повторе сохраняем старые маршруты до готовности конфига.
+                if fast and not guarded:
                     pause_tun(supervisor)
-                if config.get("kill_switch"):
+                if guarded:
                     supervisor.guard_folder = folder
                     sync_guard(supervisor, folder, [])
-                    if recovering:
-                        wait_for_xray(x, port)
-                start_tun(supervisor, config)
-                if config.get("kill_switch"):
+                    start_guarded_tun(supervisor, config, x, port, recovering)
                     supervisor.protected = True
                     say("Kill Switch включён. Блокировка прямого пакета подтверждена.")
+                else:
+                    start_tun(supervisor, config)
                 say(
                     ("VPN восстановлен. " if recovering else "Готово. ")
                     + "Туннель, DNS и выходной IP проверены. Остановка по Ctrl+C."
@@ -1847,12 +1887,21 @@ def run_session(folder, config, supervisor):
                     folder, private_port, password, rules_path, supervisor, x, config, network
                 )
                 say(reason + ". Восстанавливаю VPN…")
-            except (InterruptedError, SupervisorLost):
+                if guarded:
+                    pause_tun(supervisor)
+            except InterruptedError:
+                # Сначала снимаем DNS и TUN. Родитель закроет помощник и PF после Xray.
+                if supervisor is not None:
+                    pause_tun(supervisor, stopping=True)
+                raise
+            except SupervisorLost:
                 raise
             except (RuntimeError, OSError, sp.SubprocessError) as err:
                 if not recovering:
+                    if supervisor is not None and not guarded:
+                        pause_tun(supervisor)
                     raise
-                if config.get("kill_switch"):
+                if guarded:
                     # Помощник снимет DNS и маршруты TUN, сохранив фильтр PF.
                     pause_tun(supervisor)
                 seconds = (3, 6, 12, 24, 48, 60)[min(failures, 5)]
@@ -2164,9 +2213,14 @@ def main():
             check_external_restart(provider["port"])
     if action == "restart":
         # Не останавливаем текущую сессию, если профиль заведомо не готов.
-        xray_profile(1080)
+        _, port = xray_profile(1080)
         run([XRAY, "run", "-test", "-config", XCONF], stdout=sp.DEVNULL)
         ensure_rules(config.get("direct_rules", []))
+        with tempfile.TemporaryDirectory(prefix="preflight-", dir=BASE) as name:
+            folder = Path(name)
+            check_tun_config(
+                folder, config, port, 1081, secrets.token_urlsafe(24), folder / "private-routes.json"
+            )
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, requested_stop)
     with (BASE / "session.lock").open("a") as lock:
