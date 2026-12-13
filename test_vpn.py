@@ -1,6 +1,7 @@
 """Локальные проверки без изменения сети и без пользовательских конфигов."""
 
 from pathlib import Path
+import json
 import runpy
 import subprocess
 import tempfile
@@ -305,6 +306,85 @@ class RoutingTests(unittest.TestCase):
                 self.vpn["main"]()
             self.assertEqual(events, ["released", ("start", False)])
             self.assertFalse(stop.exists())
+
+    def test_active_guarded_restart_never_requests_stop_or_restores_happ(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            marker = folder / "test.pf"
+            marker.touch()
+            config = {"provider": {"type": "socks5", "port": 1080}, "kill_switch": True}
+            self.vpn.update(
+                BASE=folder, STOP=folder / "stop.request", PF_STATE=marker,
+                check_setup=lambda: config, socks=lambda port: True, say=Mock(),
+                xray_profile=Mock(return_value=({}, 4321)), check_tun_config=Mock(),
+                session=Mock(side_effect=RuntimeError("handoff")), run=Mock(), restore=Mock(),
+                unlock=Mock(),
+            )
+            with (
+                patch("sys.argv", ["julis-vpn", "restart"]),
+                patch("os.getuid", return_value=501),
+                patch("os.umask"), patch("signal.signal"),
+                patch("fcntl.flock", side_effect=BlockingIOError),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "handoff"):
+                    self.vpn["main"]()
+                config["kill_switch"] = False
+                with self.assertRaisesRegex(RuntimeError, "Kill Switch"):
+                    self.vpn["main"]()
+            self.vpn["session"].assert_called_once_with(False, restart_lock=ANY)
+            self.vpn["restore"].assert_not_called()
+            self.vpn["unlock"].assert_not_called()
+            self.assertFalse(self.vpn["STOP"].exists())
+
+    def test_restart_checks_guard_and_owner_before_handoff(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            old = folder / "run-old"
+            old.mkdir()
+            (old / "guard-checked").touch()
+            (old / "provider.json").write_text('["1.1.1.1"]')
+            marker = folder / "test.pf"
+            marker.touch()
+            events, helper = Mock(), Mock()
+            self.vpn.update(
+                BASE=folder, PF_STATE=marker, STATE=folder / "restore.json",
+                session_owner=Mock(side_effect=[123, 124, 123, 123]),
+                helper_ack=events.ack, checkpoint=Mock(), say=Mock(),
+            )
+            args = ("lock", folder, {"provider": {"type": "socks5"}}, helper)
+            with patch("os.kill", events.kill), patch("fcntl.flock", events.lock):
+                with self.assertRaisesRegex(RuntimeError, "изменился"):
+                    self.vpn["take_over"](*args)
+                events.kill.assert_not_called()
+                events.reset_mock()
+                self.assertEqual(self.vpn["take_over"](*args), ({"1.1.1.1"}, None))
+            self.assertEqual(events.mock_calls, [
+                call.ack(helper, b"V"), call.kill(123, self.vpn["signal"].SIGTERM),
+                call.lock("lock", self.vpn["fcntl"].LOCK_EX | self.vpn["fcntl"].LOCK_NB),
+                call.ack(helper, b"A"),
+            ])
+            self.vpn.update(interrupted=self.vpn["signal"].SIGINT, close_child=Mock())
+            self.vpn["close_supervisor"](helper, True)
+            helper.stdin.write.assert_not_called()
+            (old / "handoff-ready").touch()
+            events.reset_mock()
+            with patch("os.kill", events.kill), patch("fcntl.flock", events.lock):
+                self.vpn["take_over"](*args)
+            events.kill.assert_not_called()
+            self.assertTrue((old / "handoff.request").exists())
+
+    def test_happ_dns_uses_only_intersection_with_session_peers(self):
+        self.vpn.update(
+            happ_selection=lambda provider: {"Preferences.lastServerHost": "Vpn.Example.org."},
+            save=Mock(), say=Mock(),
+        )
+        answer = Mock(returncode=0, stdout="alias.example.org.\n1.1.1.1\n8.8.8.8\n")
+        with patch("subprocess.run", return_value=answer) as dig:
+            saved = self.vpn["remember_happ"](Path("."), {}, {"1.1.1.1"})
+            self.assertEqual(saved, ("vpn.example.org", ["1.1.1.1"]))
+            self.assertIn("@172.16.0.2", dig.call_args.args[0])
+            self.assertIsNone(self.vpn["remember_happ"](Path("."), {}, {"9.9.9.9"}))
+        self.assertEqual(self.vpn["save"].call_count, 1)
 
     def test_restart_rejects_bad_sing_config_before_stop(self):
         with tempfile.TemporaryDirectory() as name:
@@ -634,7 +714,8 @@ class RoutingTests(unittest.TestCase):
             xray_profile=lambda upstream: ({}, 4321),
             trace=events.trace,
             launch=Mock(return_value=xray),
-            prepare_tun=Mock(),
+            prepare_tun=Mock(return_value={"1.1.1.1"}),
+            remember_happ=Mock(return_value=None),
             sync_guard=events.sync_guard,
             socks=events.socks,
             pause_tun=events.pause_tun,
@@ -684,6 +765,73 @@ class RoutingTests(unittest.TestCase):
                 call.close_child(xray),
             ],
         )
+
+    def test_guarded_retries_keep_provider_peers_separate_from_private_gateways(self):
+        helper, xray = Mock(), Mock()
+        xray.poll.return_value = None
+        failure = self.vpn["ExitProbeFailed"]("curl 35")
+        first = {"1.1.1.1", "9.9.9.9"}
+        snapshots = [first, {"1.1.1.1"}, set(), {"8.8.8.8"}]
+        peers = Mock(side_effect=[[Mock(network_address=p) for p in s] for s in snapshots])
+        transports = []
+        upstream = Mock(return_value=1234)
+        self.vpn.update(
+            checkpoint=Mock(),
+            say=Mock(),
+            stable_network=Mock(),
+            network_snapshot=lambda: "wifi",
+            upstream_port=upstream,
+            xray_profile=lambda port: ({}, 4321),
+            trace=Mock(side_effect=[None, None, failure, failure, failure, None]),
+            launch=Mock(return_value=xray),
+            proxy_peers=peers,
+            remember_happ=Mock(return_value=None),
+            check_tun_config=Mock(side_effect=[{"4.4.4.4"}, set(), set(), set(), {"8.8.4.4"}]),
+            sync_guard=lambda proc, folder, tunnels: transports.append(
+                json.loads((folder / "transport.json").read_text())
+            ),
+            socks=lambda port: True,
+            pause_tun=Mock(),
+            start_tun=Mock(),
+            monitor=Mock(side_effect=["wake", InterruptedError()]),
+            delay=Mock(),
+            close_child=Mock(),
+        )
+        config = {"provider": {"type": "happ"}, "expected_ip": "192.0.2.4", "kill_switch": True}
+        with tempfile.TemporaryDirectory() as name:
+            self.vpn["BASE"] = Path(name)
+            with self.assertRaises(InterruptedError):
+                self.vpn["run_session"](Path(name), config, helper)
+        self.assertEqual(
+            transports,
+            [sorted(first | {"4.4.4.4"})] + [sorted(first)] * 3 + [sorted(first | {"8.8.4.4"})],
+        )
+        self.assertEqual(
+            [c.args[1] for c in upstream.call_args_list], [False, True, True, True, False]
+        )
+        self.assertEqual(self.vpn["start_tun"].call_count, 2)
+        messages = str(self.vpn["say"].mock_calls)
+        self.assertIn("1 из 2", messages)
+        self.assertIn("0 из 2", messages)
+        for address in ("1.1.1.1", "9.9.9.9", "8.8.8.8"):
+            self.assertNotIn(address, messages)
+
+    def test_transport_uses_explicit_peers_and_rediscovers_without_guard(self):
+        peers = Mock(return_value=[Mock(network_address="1.1.1.1")])
+        self.vpn.update(proxy_peers=peers, check_tun_config=Mock(return_value=set()))
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.vpn["BASE"] = folder
+            config = {"provider": {"server_ips": ["9.9.9.9"]}, "kill_switch": True}
+            args = (folder, config, 1234, 4321, 5678, "", folder / "private.json", None)
+            self.assertEqual(self.vpn["prepare_tun"](*args), {"9.9.9.9"})
+            peers.assert_not_called()
+            config.update(provider={}, kill_switch=False)
+            self.assertIsNone(self.vpn["prepare_tun"](*args))
+            self.assertEqual(json.loads((folder / "transport.json").read_text()), ["1.1.1.1"])
+            peers.return_value = []
+            with self.assertRaisesRegex(RuntimeError, "provider.server_ips"):
+                self.vpn["prepare_tun"](*args)
 
     def test_failed_wake_verification_requests_recovery(self):
         xray = Mock()
@@ -850,6 +998,32 @@ class RoutingTests(unittest.TestCase):
                 if end == b"Q":
                     expected.append("release")
                 self.assertEqual(events, expected)
+
+    def test_local_happ_resolver_is_scoped_and_closed_on_pause_or_eof(self):
+        watch = self.vpn["WATCH"].replace(self.vpn["PF_CODE"], "")
+        for end in (b"P", b""):
+            with self.subTest(end=end), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                (folder / "resolver.json").write_text('["first.example.org", 41234]')
+                guard = Mock(record=True)
+                resolver = Mock()
+                resolver.poll.return_value = None
+                with (
+                    patch("sys.argv", ["watch", "--wait-for-start", "tun", str(folder / "tun")]),
+                    patch("os.dup"), patch("os.dup2"), patch("signal.signal"),
+                    patch("os.read", side_effect=[b"H", b"K", end, b""]),
+                    patch("os.write") as write,
+                    patch("subprocess.Popen", return_value=resolver),
+                ):
+                    exec(watch, {"Guard": lambda: guard})
+                command = resolver.stdin.write.call_args.args[0]
+                self.assertIn("ServerAddresses * 127.0.0.1", command)
+                self.assertIn("ServerPort # 41234", command)
+                self.assertIn("SupplementalMatchDomains * first.example.org\n", command)
+                self.assertIn("/DNS temporary", command)
+                write.assert_any_call(ANY, b"H")
+                resolver.stdin.close.assert_called_once()
+                guard.release.assert_not_called()
 
     def test_watcher_cleans_only_added_routes_and_temporary_dns(self):
         # Имитируем завершение родительского процесса после включения DNS.
@@ -1088,6 +1262,31 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertEqual(self.loaded, "")
         self.assertEqual(self.calls[-1], ("-X", "123456"))
+
+    def test_restart_adopts_pf_without_flush_even_if_probe_fails(self):
+        previous = self.ns["Guard"]()
+        previous.apply(self.folder)
+        previous.isolate()
+        guard = self.ns["Guard"]()
+        with self.assertRaises(BlockingIOError):
+            guard.adopt()
+        previous.record.close()
+        with patch.dict("os.environ", SUDO_UID="502"), self.assertRaises(RuntimeError):
+            guard.adopt()
+        guard.adopt()
+        self.addCleanup(guard.record.close)
+        (self.folder / "guard.json").write_text('{"gateway":"192.0.2.1","tunnels":[]}')
+        self.ns["probe_pf"].side_effect = self.ns["ProbeFailed"]("probe")
+        with self.assertRaises(self.ns["ProbeFailed"]):
+            guard.apply(self.folder)
+        self.assertTrue(self.marker.exists())
+        self.assertIn("julis-lock", self.loaded)
+        self.assertNotIn("utun", self.loaded)
+        self.assertEqual(self.calls.count(("-E",)), 1)
+        self.assertNotIn(("-X", "123456"), self.calls)
+        self.assertNotIn(("-a", self.anchor, "-F", "rules"), self.calls)
+        guard.release()
+        self.assertFalse(self.marker.exists())
 
     def test_rollback_of_failed_first_probe(self):
         self.ns["probe_pf"].side_effect = RuntimeError("no packet")
