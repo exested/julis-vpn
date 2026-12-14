@@ -161,6 +161,7 @@ class RoutingTests(unittest.TestCase):
                 )
 
             init()
+            self.assertIs(self.vpn["settings"]()["kill_switch"], False)
             self.assertEqual(config.stat().st_mode & 0o777, 0o700)
             for path in (settings, profile):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -276,9 +277,9 @@ class RoutingTests(unittest.TestCase):
             events = []
 
             def lock(file, flags):
-                if flags & self.vpn["fcntl"].LOCK_NB:
+                self.assertTrue(flags & self.vpn["fcntl"].LOCK_NB)
+                if not stop.exists():
                     raise BlockingIOError
-                self.assertTrue(stop.exists())
                 events.append("released")
 
             self.vpn.update(
@@ -306,6 +307,42 @@ class RoutingTests(unittest.TestCase):
                 self.vpn["main"]()
             self.assertEqual(events, ["released", ("start", False)])
             self.assertFalse(stop.exists())
+
+    def test_stop_timeout_leaves_request_without_unlock_or_restore(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.vpn.update(
+                BASE=folder, STOP=folder / "stop.request", PF_STATE=folder / "test.pf",
+                say=Mock(), unlock=Mock(), restore=Mock(),
+            )
+            with (
+                patch("sys.argv", ["julis-vpn", "stop"]),
+                patch("os.getuid", return_value=501),
+                patch("os.umask"), patch("signal.signal"),
+                patch("time.monotonic", side_effect=[0, 1, 46]),
+                patch("time.sleep"),
+                patch("fcntl.flock", side_effect=BlockingIOError) as lock,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "45 с"):
+                    self.vpn["main"]()
+            self.assertEqual(lock.call_count, 2)
+            for attempt in lock.call_args_list:
+                self.assertTrue(attempt.args[1] & self.vpn["fcntl"].LOCK_NB)
+            self.assertTrue(self.vpn["STOP"].exists())
+            self.vpn["unlock"].assert_not_called()
+            self.vpn["restore"].assert_not_called()
+
+    def test_helper_timeout_does_not_dump_script_or_retry_unlock(self):
+        helper = Mock(protected=True, taking_over=False)
+        helper.wait.side_effect = subprocess.TimeoutExpired(["sudo", "-c", self.vpn["WATCH"]], 15)
+        self.vpn.update(interrupted=self.vpn["signal"].SIGINT, unlock=Mock(), STOP=Mock())
+        with self.assertRaisesRegex(self.vpn["SupervisorLost"], "TUN.*15 с") as error:
+            self.vpn["close_supervisor"](helper, True)
+        self.assertLess(len(str(error.exception)), 200)
+        helper.stdin.write.assert_called_once_with(b"Q")
+        helper.stdout.close.assert_called_once()
+        helper.kill.assert_not_called()
+        self.vpn["unlock"].assert_not_called()
 
     def test_active_guarded_restart_never_requests_stop_or_restores_happ(self):
         with tempfile.TemporaryDirectory() as name:
@@ -341,10 +378,10 @@ class RoutingTests(unittest.TestCase):
             folder = Path(name)
             old = folder / "run-old"
             old.mkdir()
-            (old / "guard-checked").touch()
-            (old / "provider.json").write_text('["1.1.1.1"]')
             marker = folder / "test.pf"
             marker.touch()
+            (old / "guard-checked").touch()
+            (old / "provider.json").write_text('["1.1.1.1"]')
             events, helper = Mock(), Mock()
             self.vpn.update(
                 BASE=folder, PF_STATE=marker, STATE=folder / "restore.json",
@@ -372,6 +409,31 @@ class RoutingTests(unittest.TestCase):
                 self.vpn["take_over"](*args)
             events.kill.assert_not_called()
             self.assertTrue((old / "handoff.request").exists())
+
+    def test_restart_ignores_only_markers_older_than_current_pf_record(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            record = folder / "test.pf"
+            record.touch()
+            self.vpn.update(
+                BASE=folder, PF_STATE=record, STATE=folder / "restore.json",
+                helper_ack=Mock(), checkpoint=Mock(), say=Mock(), save=Mock(),
+            )
+            previous, active = folder / "run-previous", folder / "run-current"
+            for path in (previous, active):
+                path.mkdir()
+                (path / "guard-checked").touch()
+                (path / "handoff-ready").touch()
+                (path / "provider.json").write_text('["1.1.1.1"]')
+            args = ("lock", folder, {"provider": {"type": "socks5"}}, Mock())
+            with patch("fcntl.flock"):
+                with self.assertRaisesRegex(RuntimeError, "однозначный"):
+                    self.vpn["take_over"](*args)
+                self.vpn["helper_ack"].assert_not_called()
+                self.vpn["os"].utime(previous / "guard-checked", (1, 1))
+                self.vpn["take_over"](*args)
+            self.assertFalse((previous / "handoff.request").exists())
+            self.assertTrue((active / "handoff.request").exists())
 
     def test_happ_dns_uses_only_intersection_with_session_peers(self):
         self.vpn.update(
@@ -615,6 +677,7 @@ class RoutingTests(unittest.TestCase):
             authorize_tun=Mock(return_value="helper"),
             pause_tun=Mock(),
             close_child=Mock(),
+            sync_guard=Mock(),
             start_tun=Mock(side_effect=[None, RuntimeError("DNS"), None]),
             monitor=Mock(side_effect=["wifi changed", InterruptedError()]),
             delay=Mock(),
@@ -626,6 +689,7 @@ class RoutingTests(unittest.TestCase):
         self.vpn["authorize_tun"].assert_called_once()
         self.assertEqual(self.vpn["pause_tun"].call_count, 3)
         self.vpn["delay"].assert_called_once_with(3)
+        self.vpn["sync_guard"].assert_not_called()
         self.assertEqual(self.vpn["start_tun"].call_count, 3)
         self.assertEqual(self.vpn["monitor"].call_count, 2)
         self.assertEqual(

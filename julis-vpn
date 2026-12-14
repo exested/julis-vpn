@@ -1311,6 +1311,14 @@ def close_child(p):
         pass
     try:
         p.wait(timeout=15)
+    except sp.TimeoutExpired:
+        # В argv помощника находится весь WATCH. Не печатаем команду в терминал.
+        # Не прерываем очистку помощника и не снимаем PF из родителя.
+        name = "TUN" if p.stdout is not None else "локального прокси"
+        raise SupervisorLost(
+            f"Помощник {name} не завершился за 15 с. Остановка VPN не подтверждена. "
+            "Проверь julis-vpn doctor перед повторным запуском."
+        ) from None
     finally:
         if p.stdout is not None:
             p.stdout.close()
@@ -2102,11 +2110,35 @@ def session_owner():
     return pid
 
 
+def wait_session_lock(lock, *, stopping=False):
+    def acquired():
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+    # При stop файл stop.request уже существует, поэтому checkpoint() здесь
+    # отменил бы ожидание сразу. Запрос остаётся активным и после таймаута.
+    wait_for(
+        acquired, 45,
+        "Предыдущий сеанс не освободил блокировку за 45 с. Проверь julis-vpn doctor.",
+        restoring=stopping,
+    )
+
+
 def take_over(lock, folder, config, supervisor):
     # Не посылаем stop.request: штатный stop снимает PF и возвращает режим Happ.
     supervisor.taking_over = True
-    active = [p.parent for p in BASE.glob("run-*/guard-checked") if p.parent != folder]
-    if len(active) != 1 or not PF_STATE.exists():
+    # После аварийной перезагрузки каталоги run-* могут остаться на диске.
+    # Помощник записывает PF_STATE до первой подтверждённой проверки PF.
+    record = PF_STATE.stat()
+    active = [
+        p.parent for p in BASE.glob("run-*/guard-checked")
+        if p.parent != folder and not p.parent.is_symlink() and not p.is_symlink()
+        and p.is_file() and p.stat().st_mtime_ns >= record.st_mtime_ns
+    ]
+    if len(active) != 1:
         raise RuntimeError("Не найден однозначный защищённый сеанс. Перезапуск отменён.")
     old = active[0]
     provider = config["provider"]
@@ -2141,7 +2173,10 @@ def take_over(lock, folder, config, supervisor):
             mapping = remember_happ(folder, provider, peers)
     helper_ack(supervisor, b"V")
     checkpoint()
-    if not PF_STATE.exists() or not old.exists() or (owner and owner != session_owner()):
+    if (
+        not PF_STATE.exists() or not os.path.samestat(record, PF_STATE.stat())
+        or not old.exists() or (owner and owner != session_owner())
+    ):
         raise RuntimeError("Сеанс изменился. Перезапуск отменён.")
     say("Передаю управление VPN с сохранением Kill Switch…")
     if cooperative:
@@ -2150,14 +2185,7 @@ def take_over(lock, folder, config, supervisor):
         # Совместимость с версией до появления handoff.request.
         os.kill(owner, signal.SIGTERM)
 
-    def acquired():
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            return False
-
-    wait_for(acquired, 45, "Предыдущий сеанс не освободил блокировку. Проверь julis-vpn doctor.")
+    wait_session_lock(lock)
     helper_ack(supervisor, b"A")
     save(folder / "provider.json", sorted(peers))
     if mapping:
@@ -2504,7 +2532,7 @@ def main():
                 return
             STOP.touch()
             say("Останавливаю профиль…")
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            wait_session_lock(lock, stopping=True)
         STOP.unlink(missing_ok=True)
         if action in ("stop", "unlock"):
             unlock()
