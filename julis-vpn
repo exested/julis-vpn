@@ -33,6 +33,7 @@ DNS_IP = "172.16.0.2"
 ALLOWED_RULES = ("geoip-ru", "geosite-vk", "geosite-ozon")
 PREFS = "com.happ"
 HAPP_CONTENTS = Path("/Applications/Happ.app/Contents")
+HAPP_ROUTING = Path.home() / "Library/Preferences/Happ/routing.json"
 TUN = "Preferences.AdvancedSettings.tun"
 PROXY = "Preferences.AdvancedSettings.systemProxy"
 SOCKS_KEY = "Preferences.allowConnectionFromLAN.Socks5Port"
@@ -342,11 +343,34 @@ def connect_happ(restoring=False):
     wait_for(lambda: socks(port), 35, f"Happ не открыл SOCKS-порт {port}.", restoring)
 
 
-def proxy_listeners(ports):
-    listeners = {}
+def tcp_rows():
+    pid_index = None
     for line in output(["/usr/sbin/netstat", "-anv", "-p", "tcp"]).splitlines():
         fields = line.split()
-        if len(fields) < 7 or fields[5] != "LISTEN":
+        if fields and fields[0] == "Proto":
+            # В заголовке Local Address и Foreign Address занимают по два слова.
+            pid_index = None
+            pid_column = "process:pid" if "process:pid" in fields else "pid"
+            if "(state)" in fields and pid_column in fields:
+                pid_index = 5 + fields.index(pid_column) - fields.index("(state)")
+            continue
+        if len(fields) < 7 or fields[5] not in ("LISTEN", "ESTABLISHED"):
+            continue
+        # На разных версиях macOS владелец указан как PID или имя:PID.
+        if pid_index is not None and 6 <= pid_index < len(fields):
+            owner = fields[pid_index]
+        else:
+            owner = next((f for f in fields[6:] if re.fullmatch(r"[^: ]+:\d+", f)), "")
+        pid = owner.rsplit(":", 1)[-1]
+        yield fields, pid if pid.isdigit() and int(pid) > 0 else ""
+
+
+def proxy_listeners(ports, rows=None):
+    listeners = {}
+    if rows is None:
+        rows = tcp_rows()
+    for fields, owner in rows:
+        if fields[5] != "LISTEN":
             continue
         endpoint = fields[3].rsplit(".", 1)
         if (
@@ -355,7 +379,6 @@ def proxy_listeners(ports):
             and endpoint[1].isdigit()
             and int(endpoint[1]) in ports
         ):
-            owner = next((f for f in fields[6:] if re.fullmatch(r"[^: ]+:\d+", f)), "")
             listeners[int(endpoint[1])] = owner
     return listeners
 
@@ -396,6 +419,14 @@ def prefs():
     return plistlib.loads(data)
 
 
+def write_happ_pref(key, value):
+    kind = "-bool" if key in (TUN, PROXY) else ("-int" if type(value) is int else "-string")
+    try:
+        run(["/usr/bin/defaults", "write", PREFS, key, kind, str(value)])
+    except sp.SubprocessError:
+        raise RuntimeError("Не удалось записать настройки Happ.") from None
+
+
 def restore():
     if not STATE.exists():
         return
@@ -411,12 +442,7 @@ def restore():
                 if key in current:
                     run(["/usr/bin/defaults", "delete", PREFS, key])
             else:
-                kind = (
-                    "-bool"
-                    if key in (TUN, PROXY)
-                    else ("-int" if type(value) is int else "-string")
-                )
-                run(["/usr/bin/defaults", "write", PREFS, key, kind, str(value)])
+                write_happ_pref(key, value)
     original_port = int(state["keys"].get(SOCKS_KEY) or 10808)
     if state["connected"]:
         if not socks(original_port):
@@ -445,17 +471,23 @@ def happ_tun():
     )
 
 
-def local_happ():
+def local_happ(selection=None):
     happ_bundle_version()
     p = validated_happ_prefs()
     keys = {k: p.get(k) for k in (TUN, PROXY, SOCKS_KEY, HTTP_KEY)}
     old_socks, _ = happ_ports(p)
+    if selection:
+        if STATE.exists() or socks(old_socks) or happ_tun():
+            raise RuntimeError("Happ уже подключён или ожидает восстановления. Повтори запуск.")
+        # При ошибке запуска restore() вернёт и прежний сервер.
+        keys.update({key: p.get(key) for key in HAPP_SERVER_KEYS})
     # Единственный снимок до первого запуска, в том числе при переподключении.
     if not STATE.exists():
         save(
             STATE,
             {
                 "keys": keys,
+                "subscription_id": happ_subscription_id((selection or p).get("Preferences.lastSubscription")),
                 "running": happ_running(),
                 "connected": socks(old_socks),
                 "happ_tun": happ_tun(),
@@ -463,6 +495,9 @@ def local_happ():
         )
     quit_happ()
     checkpoint()
+    if selection:
+        for key in HAPP_SERVER_KEYS:
+            write_happ_pref(key, selection[key])
     # Новые локальные порты не пересекаются со старым ядром и его закрывающимися соединениями.
     with socket.socket() as proxy, socket.socket() as http:
         for sock in (proxy, http):
@@ -578,35 +613,28 @@ def corporate_interface(private):
     return connection[0] if connection else None
 
 
+def probe_soa(private, server, source=None):
+    zone = private["domains"][-1].rstrip(".").lower() + "."
+    args = ["/usr/bin/dig", "+tries=1", "+time=2", "+noall", "+comments", "+answer"]
+    if source:
+        args.extend(["-b", source])
+    reply = output([*args, "@" + server, zone, "SOA"])
+    # NOERROR без ответа может содержать SOA родительской зоны в AUTHORITY.
+    if "status: NOERROR" not in reply:
+        return False
+    answers = reply.partition(";; ANSWER SECTION:")[2].split("\n\n", 1)[0]
+    return any(
+        len(fields) >= 5 and fields[0].lower() == zone and fields[2:4] == ["IN", "SOA"]
+        for fields in (line.split() for line in answers.splitlines())
+    )
+
+
 def corp_dns_ok(interface, private):
-    # Привязываем пробный запрос к адресу выбранного VPN-интерфейса.
     details = output(["/sbin/ifconfig", interface])
     address = re.search(r"^\s*inet (\S+) ", details, re.M)
     if not address:
         return False
-    reply = output(
-        [
-            "/usr/bin/dig",
-            "+tries=1",
-            "+time=2",
-            "-b",
-            address.group(1),
-            "@" + private["dns"],
-            private["domains"][-1],
-            "SOA",
-        ]
-    )
-    if "status: NOERROR" not in reply or route_if(private["dns"]) != interface:
-        return False
-    if private.get("client") == "manual":
-        # NOERROR бывает и при пустом ответе. В ручном режиме проверяем саму зону.
-        zone = private["domains"][-1].rstrip(".").lower() + "."
-        answers = reply.partition(";; ANSWER SECTION:")[2].split("\n\n", 1)[0]
-        return any(
-            len(fields) >= 5 and fields[0].lower() == zone and fields[2:4] == ["IN", "SOA"]
-            for fields in (line.split() for line in answers.splitlines())
-        )
-    return True
+    return probe_soa(private, private["dns"], address.group(1)) and route_if(private["dns"]) == interface
 
 
 def physical_uplink():
@@ -631,12 +659,12 @@ def uplink_details():
 
 
 def proxy_peers(port):
-    owner = proxy_listeners([port]).get(port)
+    rows = list(tcp_rows())
+    owner = proxy_listeners([port], rows).get(port)
     peers = set()
     if owner:
-        for line in output(["/usr/sbin/netstat", "-anv", "-p", "tcp"]).splitlines():
-            fields = line.split()
-            if len(fields) < 7 or fields[5] != "ESTABLISHED" or owner not in fields[6:]:
+        for fields, pid in rows:
+            if fields[5] != "ESTABLISHED" or owner != pid:
                 continue
             host = fields[4].rsplit(".", 1)[0].split("%")[0]
             try:
@@ -727,17 +755,18 @@ def runtime_config(config, local_port, private_port, password, rules_path, boots
     }
     private = config.get("private_network")
     if private:
-        outbounds.append(
-            {
-                "type": "socks",
-                "tag": "private",
-                "server": "127.0.0.1",
-                "server_port": private_port,
-                "version": "5",
-                "username": "private",
-                "password": password,
-            }
-        )
+        relay = {
+            "type": "socks",
+            "tag": "private",
+            "server": "127.0.0.1",
+            "server_port": private_port,
+            "version": "5",
+            "username": "private",
+            "password": password,
+        }
+        outbounds.append(relay)
+        # После простоя или смены прокси DNS может сохранить уже закрытый UDP-порт SOCKS.
+        outbounds.append({**relay, "tag": "private-dns", "udp_over_tcp": True})
         sets.append(
             {
                 "type": "local",
@@ -750,8 +779,15 @@ def runtime_config(config, local_port, private_port, password, rules_path, boots
             dns["rules"].append({"domain": list(bootstrap_hosts), "server": "doh"})
             rules.append({"domain": list(bootstrap_hosts), "outbound": "direct"})
         dns["servers"].append(
-            {"type": "udp", "tag": "corp", "server": private["dns"], "detour": "private"}
+            {"type": "udp", "tag": "corp", "server": private["dns"], "detour": "private-dns"}
         )
+        # Ответ из кеша переживает перезапуск прокси и не подтверждает доступность VPN.
+        dns["rules"].append({
+            "domain": [private["domains"][-1].rstrip(".")],
+            "query_type": ["SOA"],
+            "server": "corp",
+            "disable_cache": True,
+        })
         dns["rules"].append({"domain_suffix": private["domains"], "server": "corp"})
         rules.extend(
             [
@@ -1165,11 +1201,13 @@ def shutdown(child, timeout):
         child.wait()
 
 
-def run_child():
+def run_child(scoped_routes=False):
     p = store = None
     try:
         if privileged:
             pin_peers(sys.argv[-1])
+            if scoped_routes:
+                direct_routes()
         group = guard.gid if privileged and guard.record else None
         p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, group=group)
         while p.poll() is None:
@@ -1182,9 +1220,7 @@ def run_child():
                 return command
             if privileged and command == b"K":
                 update_guard()
-            if privileged and command in (b"D", b"B") and store is None:
-                if command == b"B":
-                    direct_routes()
+            if privileged and command == b"D" and store is None:
                 store = subprocess.Popen(["/usr/sbin/scutil"],stdin=subprocess.PIPE,text=True)
                 store.stdin.write('d.init\nd.add ServerAddresses * 172.16.0.2\n'
                                   'd.add SupplementalMatchDomains * ""\nd.add SearchOrder # 1\n'
@@ -1261,8 +1297,8 @@ while True:
         update_guard()
     elif command == b"P":
         os.write(control, b"P")
-    elif command == b"S":
-        result = run_child()
+    elif command in (b"S", b"B"):
+        result = run_child(scoped_routes=command == b"B")
         if result == b"Q":
             guard.release()
             break
@@ -1600,11 +1636,80 @@ def private_config(port, password, interface, private):
     }
 
 
-def monitor(folder, port, password, rules_path, main_tun, xray, config, network):
+def close_running_relay(relay):
+    if relay.poll() is None:
+        close_child(relay)
+
+
+def start_private_proxy(folder, port, password, candidate, private):
+    conf = folder / "private.json"
+    save(conf, private_config(port, password, candidate, private))
+    run([SING, "check", "-c", conf])
+    relay = launch([SING, "run", "-c", conf])
+    with ExitStack() as cleanup:
+        cleanup.callback(close_child, relay)
+        wait_for(
+            lambda: relay.poll() is not None or socks(port, 2),
+            4,
+            "Локальный корпоративный прокси не запустился.",
+        )
+        if relay.poll() is not None:
+            raise RuntimeError("Не удалось запустить локальный корпоративный прокси.")
+        cleanup.pop_all()
+    return relay
+
+
+def private_dns_ready(private):
+    try:
+        return probe_soa(private, DNS_IP)
+    except InterruptedError:
+        raise
+    except (OSError, sp.SubprocessError):
+        return False
+
+
+def prepare_private_proxy(folder, port, password, private):
+    try:
+        connection = private_connection(private)
+        if connection:
+            for attempt in range(2):
+                try:
+                    if corp_dns_ok(connection[0], private):
+                        relay = start_private_proxy(folder, port, password, connection[0], private)
+                        return relay, connection
+                except sp.SubprocessError:
+                    if attempt:
+                        raise
+                if not attempt:
+                    delay(0.5)
+                    if private_connection(private) != connection:
+                        break
+            say("Не удалось подтвердить SOA последней зоны private_network.domains "
+                "через корпоративный VPN. Повторю после запуска.")
+    except (InterruptedError, SupervisorLost):
+        raise
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as err:
+        say(f"Корпоративная сеть пока недоступна. Повторю после запуска. {err}")
+    return None, None
+
+
+def verify_after_wake(main_tun, config):
+    say("Проверяю туннель после восстановления сети…")
+    try:
+        verify_tunnel(main_tun, config, timeout=10)
+    except (InterruptedError, SupervisorLost):
+        raise
+    except (OSError, RuntimeError, sp.SubprocessError) as err:
+        return f"Туннель после пробуждения не подтверждён ({err})"
+    say("Маршруты, DNS и выходной IP в порядке.")
+    return None
+
+
+def monitor(folder, port, password, rules_path, main_tun, xray, config, network, initial=None,
+            check_private_dns=False):
     private = config.get("private_network")
-    relay = None
-    active = None
-    active_connection = None
+    relay, active_connection = initial or (None, None)
+    active = active_connection[0] if active_connection else None
     known_networks = (
         set(json.loads(rules_path.read_text())["rules"][0]["ip_cidr"]) if private else set()
     )
@@ -1623,29 +1728,24 @@ def monitor(folder, port, password, rules_path, main_tun, xray, config, network)
                 last_check = now
                 wake = marker
                 current = network_snapshot()
-                if current is None or current != network or woke:
+                resumed = current is None or current != network or woke
+                if resumed:
                     say("Сеть изменилась или Mac проснулся. Жду устойчивое подключение…")
                     current = stable_network(main_tun)
                     # При новой метке AutoJoin достаточно проверить работающий туннель.
                     if current[:-1] != network[:-1]:
                         main_tun.stable_snapshot = current
                         return "Изменилось подключение к сети"
-                    # После сна имя utun могло достаться другой сессии.
-                    if relay is not None:
-                        close_child(relay)
-                        active = relay = active_connection = None
-                        if config.get("kill_switch"):
+                    if config.get("kill_switch"):
+                        # После сна заново подтверждаем интерфейс до расширения разрешений PF.
+                        if relay is not None:
+                            close_child(relay)
+                            active = relay = active_connection = None
                             sync_guard(main_tun, folder, [main_tun.guard_tun])
-                    say("Проверяю туннель после восстановления сети…")
-                    try:
-                        verify_tunnel(main_tun, config, timeout=10)
-                    except (InterruptedError, SupervisorLost):
-                        raise
-                    except (OSError, RuntimeError, sp.SubprocessError) as err:
-                        return f"Туннель после пробуждения не подтверждён ({err})"
-                    say("Маршруты, DNS и выходной IP в порядке.")
+                        failure = verify_after_wake(main_tun, config)
+                        if failure:
+                            return failure
                     network = current
-                    last_check = time.time()
                 elif not system_dns_ready():
                     wait_for(system_dns_ready, 5, "Изменился системный DNS.")
                 connection = private_connection(private) if private else None
@@ -1668,23 +1768,20 @@ def monitor(folder, port, password, rules_path, main_tun, xray, config, network)
                         sync_guard(main_tun, folder, tunnels, probe)
                         guard_check = time.monotonic() + 20
                 try:
-                    if candidate and not active and corp_dns_ok(candidate, private):
-                        conf = folder / "private.json"
-                        save(conf, private_config(port, password, candidate, private))
-                        run([SING, "check", "-c", conf])
-                        relay = launch([SING, "run", "-c", conf])
-                        wait_for(
-                            lambda: relay.poll() is not None or socks(port, 2),
-                            4,
-                            "Локальный корпоративный прокси не запустился.",
-                        )
-                        if relay.poll() is not None:
-                            raise RuntimeError(
-                                "Не удалось запустить локальный корпоративный прокси."
-                            )
+                    if resumed and active:
+                        # Имя utun и локальный IP могут повториться в другой сессии.
+                        if not corp_dns_ok(active, private):
+                            raise RuntimeError("После сна не получен SOA корпоративной зоны.")
+                        check_private_dns = True
+                    elif candidate and not active and corp_dns_ok(candidate, private):
+                        relay = start_private_proxy(folder, port, password, candidate, private)
                         active = candidate
                         active_connection = connection
+                        check_private_dns = not config.get("kill_switch")
                         say("Корпоративный VPN подключён через " + active + ".")
+                    if active and check_private_dns and private_dns_ready(private):
+                        check_private_dns = False
+                        say("Корпоративный DNS через туннель проверен.")
                     if active and private.get("client") != "manual":
                         routes = networks_on(active, "inet") + networks_on(active, "inet6")
                         networks = {str(n) for n in routes if n.prefixlen > 1}
@@ -1702,6 +1799,13 @@ def monitor(folder, port, password, rules_path, main_tun, xray, config, network)
                     tunnels = [main_tun.guard_tun] + ([active] if active else [])
                     if sorted(tunnels) != main_tun.guard_tunnels or main_tun.guard_probe:
                         sync_guard(main_tun, folder, tunnels)
+                if resumed:
+                    # Без PF восстанавливаем частную сеть до долгой проверки внешнего IP.
+                    if not config.get("kill_switch"):
+                        failure = verify_after_wake(main_tun, config)
+                        if failure:
+                            return failure
+                    last_check = time.time()
                 retry_at = time.monotonic() + 4
             time.sleep(0.35)
         return "Остановился Xray"
@@ -1714,7 +1818,10 @@ def happ_selection(provider):
     current = validated_happ_prefs()
     required = provider.get("subscription_id")
     if required and str(current.get("Preferences.lastSubscription")) != str(required):
-        raise RuntimeError("Выбери нужную подписку Happ или обнови provider.subscription_id.")
+        raise RuntimeError(
+            "Подписка Happ отличается от provider.subscription_id. "
+            "Проверь выбор в Happ и выполни julis-vpn doctor, чтобы сохранить его."
+        )
     return current
 
 
@@ -1722,7 +1829,9 @@ def upstream_port(provider, check_only):
     if provider["type"] == "happ":
         current = happ_selection(provider)
         if not check_only:
-            return local_happ()
+            port = local_happ()
+            happ_selection(provider)
+            return port
         port, _ = happ_ports(current)
     else:
         port = provider["port"]
@@ -1819,15 +1928,19 @@ def start_tun(process, config):
             raise RuntimeError("sing-box завершился при запуске.")
         return "172.16.0.1 -->" in output(["/sbin/ifconfig"])
 
-    tun_command(process, b"S")
+    # Первые пакеты могут попасть в TUN до появления системного DNS.
+    scoped = (
+        config.get("direct_rules") or config.get("kill_switch")
+        or config["provider"].get("type") == "happ"
+    )
+    tun_command(process, b"B" if scoped else b"S")
     wait_for(tun_ready, 10, "Не появился TUN sing-box.")
     if config.get("kill_switch"):
         process.guard_tun = route_if(DNS_IP)
         if not re.fullmatch(r"utun[0-9]+", process.guard_tun):
             raise RuntimeError("Нет интерфейса sing-box для Kill Switch.")
         sync_guard(process, process.guard_folder, [process.guard_tun])
-    scoped = config.get("direct_rules") or config.get("kill_switch")
-    tun_command(process, b"B" if scoped else b"D")
+    tun_command(process, b"D")
     wait_for(system_dns_ready, 8, "macOS не выбрала DNS туннеля.")
     verify_tunnel(process, config)
 
@@ -1846,15 +1959,51 @@ def check_tun_config(folder, config, port, private_port, password, rules_path):
     return vpn_peers
 
 
+def selected_happ_peers(provider, peers):
+    # У одного ядра Happ есть и служебные подключения. Маршрут /32 действует на весь Mac.
+    host = happ_selection(provider).get("Preferences.lastServerHost")
+    if not isinstance(host, str):
+        return set()
+    host = host.lower().rstrip(".")
+    try:
+        return peers & {str(ipaddress.ip_address(host))}
+    except ValueError:
+        if not gateway_domain(host):
+            return set()
+    try:
+        result = sp.check_output(
+            ["/usr/bin/dscacheutil", "-q", "host", "-a", "name", host],
+            text=True, timeout=3, stderr=sp.DEVNULL,
+        )
+    except InterruptedError:
+        raise
+    except (OSError, sp.SubprocessError):
+        return set()
+    addresses = set()
+    for value in re.findall(r"^ip(?:v6)?_address:\s*(\S+)", result, re.M):
+        try:
+            addresses.add(str(ipaddress.ip_address(value)))
+        except ValueError:
+            continue
+    return peers & addresses
+
+
 def prepare_tun(folder, config, upstream, port, private_port, password, rules_path, session_peers):
     vpn_peers = check_tun_config(folder, config, port, private_port, password, rules_path)
     # При действующем PF даже непустой снимок TCP может содержать только
     # часть узлов. Не меняем по нему исключения первого узла до конца сеанса.
-    peers = set(config["provider"].get("server_ips", [])) or session_peers or {
-        str(n.network_address) for n in proxy_peers(upstream)
-    }
+    provider = config["provider"]
+    peers = set(provider.get("server_ips", [])) or session_peers
     if not peers:
-        raise RuntimeError("Не удалось определить узел провайдера. Укажи provider.server_ips.")
+        peers = {str(n.network_address) for n in proxy_peers(upstream)}
+        if provider.get("type") == "happ" and not config.get("kill_switch"):
+            if peers:
+                peers = selected_happ_peers(provider, peers)
+                peers.discard(config.get("expected_ip"))
+            if not peers:
+                say("Адрес Happ не подтверждён. Использую правило процесса без маршрута к узлу.")
+        elif not peers:
+            raise RuntimeError("Не удалось определить узел провайдера. Укажи provider.server_ips.")
     save(folder / "transport.json", sorted(peers | vpn_peers))
     return peers if config.get("kill_switch") else None
 
@@ -1978,7 +2127,7 @@ def start_happ_dns(folder, supervisor, mapping, cleanup):
     say("Для имени сервера Happ включён временный локальный DNS.")
 
 
-def run_session(folder, config, supervisor, previous=None):
+def run_session(folder, config, supervisor, previous=None, selection=None):
     provider = config["provider"]
     guarded = config.get("kill_switch", False)
     rules_path = folder / "private-routes.json"
@@ -2016,7 +2165,13 @@ def run_session(folder, config, supervisor, previous=None):
                         raise RuntimeError("Ожидаю внешний SOCKS5-клиент.")
                     if not guarded:
                         pause_tun(supervisor)
-                upstream = upstream_port(provider, supervisor is None or fast or reuse_happ)
+                if selection is not None:
+                    old_provider = provider
+                    provider = dict(provider, subscription_id=str(selection["Preferences.lastSubscription"]))
+                    config = dict(config, provider=provider)
+                    upstream = activate_happ_server(selection)
+                else:
+                    upstream = upstream_port(provider, supervisor is None or fast or reuse_happ)
                 profile, port = xray_profile(upstream)
                 xconf = folder / "xray.json"
                 save(xconf, profile)
@@ -2042,6 +2197,9 @@ def run_session(folder, config, supervisor, previous=None):
                 # Без PF на первом повторе сохраняем старые маршруты до готовности конфига.
                 if fast and not guarded:
                     pause_tun(supervisor)
+                monitor_options = {}
+                private = config.get("private_network")
+                private_status = ""
                 if guarded:
                     supervisor.guard_folder = folder
                     sync_guard(supervisor, folder, [])
@@ -2054,16 +2212,47 @@ def run_session(folder, config, supervisor, previous=None):
                         mapping = remember_happ(folder, provider, session_peers) or mapping
                     say("Kill Switch включён. Блокировка прямого пакета подтверждена.")
                 else:
-                    start_tun(supervisor, config)
+                    # После включения TUN корпоративные запросы сразу идут на этот порт.
+                    if private:
+                        relay, connection = prepare_private_proxy(folder, private_port, password, private)
+                        if relay is not None:
+                            cycle.callback(close_running_relay, relay)
+                            monitor_options["initial"] = (relay, connection)
+                            say("Корпоративный прокси готов через " + connection[0] + ".")
+                    try:
+                        start_tun(supervisor, config)
+                    except TunnelDNSTimeout as err:
+                        if recovering:
+                            raise  # Повторы при восстановлении уже выполняет внешний цикл.
+                        say(f"{err} Заново проверяю выход и один раз перезапускаю TUN.")
+                        pause_tun(supervisor)
+                        trace(config["expected_ip"], port, x, timeout=12)
+                        # После переподключения Happ мог выбрать другой адрес узла.
+                        prepare_tun(
+                            folder, config, upstream, port, private_port, password, rules_path, None
+                        )
+                        start_tun(supervisor, config)
+                    if private:
+                        if relay is not None and relay.poll() is None and private_dns_ready(private):
+                            private_status = " Корпоративный DNS через туннель проверен."
+                        else:
+                            monitor_options["check_private_dns"] = True
+                            private_status = " Корпоративный DNS пока не подтверждён. Проверю повторно."
+                if selection is not None:
+                    # До подтверждения DNS и выхода сохраняем прежний выбор для отката.
+                    confirm_happ_server(old_provider, selection)
+                    selection = None
                 say(
                     ("VPN восстановлен. " if recovering else "Готово. ")
-                    + "Туннель, DNS и выходной IP проверены. Остановка по Ctrl+C."
+                    + "Основной туннель, DNS и выходной IP проверены."
+                    + private_status + " Остановка по Ctrl+C."
                 )
                 recovering = True
                 failures = 0
                 exit_failures = 0
                 reason = monitor(
-                    folder, private_port, password, rules_path, supervisor, x, config, network
+                    folder, private_port, password, rules_path, supervisor, x, config, network,
+                    **monitor_options,
                 )
                 say(reason + ". Восстанавливаю VPN…")
                 if guarded:
@@ -2194,9 +2383,11 @@ def take_over(lock, folder, config, supervisor):
     return peers, mapping
 
 
-def session(check_only, restart_lock=None):
+def session(check_only, restart_lock=None, selection=None):
     global handoff_request
     config = settings()
+    if selection is not None and config["provider"]["type"] != "happ":
+        raise RuntimeError("Провайдер изменился после выбора подписки.")
     run([XRAY, "run", "-test", "-config", XCONF], stdout=sp.DEVNULL)
     ensure_rules(config.get("direct_rules", []))
     with ExitStack() as cleanup:
@@ -2214,7 +2405,7 @@ def session(check_only, restart_lock=None):
             if not config.get("kill_switch"):
                 raise RuntimeError("Перезапуск не может отключать действующий Kill Switch.")
             previous = take_over(restart_lock, folder, config, supervisor)
-        run_session(folder, config, supervisor, previous)
+        run_session(folder, config, supervisor, previous, selection)
 
 
 def check_setup():
@@ -2303,6 +2494,255 @@ def doctor_recent_pf_check():
     return fresh == 1
 
 
+def happ_subscription_id(value):
+    # В Happ идентификаторы бывают отрицательными. Произвольный текст не печатаем.
+    if type(value) in (str, int) and re.fullmatch(r"-?[0-9]{1,20}", str(value)):
+        return str(value)
+    return None
+
+
+def happ_label(value):
+    # Не выводим ссылки, управляющие последовательности и адреса из профиля.
+    if isinstance(value, str) and re.fullmatch(r"[\w ()+—-]{1,60}", value):
+        return value.strip()
+    return ""
+
+
+def happ_subscriptions(current):
+    # Свёрнутые разделы дополняют список, но не определяют текущий выбор.
+    names = {}
+    try:
+        routing = json.loads(HAPP_ROUTING.read_text())
+    except (OSError, ValueError):
+        routing = None
+    if isinstance(routing, dict):
+        for key, field in (("subConfigs", "selectedProfile"), ("routings", "name")):
+            rows = routing.get(key)
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict):
+                        item = happ_subscription_id(row.get("subscriptionId"))
+                        if item and not names.get(item):
+                            names[item] = happ_label(row.get(field))
+    collapsed = current.get("Preferences.Subscriptions.subsCollapsedSections")
+    if isinstance(collapsed, str):
+        try:
+            collapsed = json.loads(collapsed)
+        except ValueError:
+            collapsed = None
+    if isinstance(collapsed, list):
+        for value in collapsed:
+            item = happ_subscription_id(value)
+            if item:
+                names.setdefault(item, "")
+    names.pop("0", None)
+    selected = happ_subscription_id(current.get("Preferences.lastSubscription"))
+    if selected:
+        names.setdefault(selected, "")
+    return {item: names[item] or "Без названия" for item in sorted(names, key=int)}
+
+
+def show_happ_subscriptions(current, active=False):
+    selected = happ_subscription_id(current.get("Preferences.lastSubscription"))
+    names = happ_subscriptions(current)
+    if names:
+        say("Подписки Happ")
+    for number, (item, name) in enumerate(names.items(), 1):
+        marker = ""
+        if item == selected:
+            marker = " (активна)" if active else " (выбрана)"
+        say(f"  {number}. {name}  ·  ID {item}{marker}")
+    return list(names)
+
+
+def select_happ_number(items):
+    if not sys.stdin.isatty():
+        raise RuntimeError("Выбери подписку в терминале или сначала подключись в Happ.")
+    while True:
+        print(f"Выбери подписку [1–{len(items)}], q — отмена > ", end="", flush=True)
+        while not select.select([sys.stdin], [], [], 0.25)[0]:
+            checkpoint()
+        checkpoint()
+        line = sys.stdin.readline()
+        if not line or line.strip().lower() in ("q", "й"):
+            raise InterruptedError()
+        choice = line.strip()
+        if re.fullmatch(r"[0-9]{1,6}", choice) and 1 <= int(choice) <= len(items):
+            return items[int(choice) - 1]
+        if choice in items:
+            return choice
+        say("Введи номер из списка.")
+
+
+HAPP_SERVER_KEYS = (
+    "Preferences.lastServer",
+    "Preferences.lastServerGuid",
+    "Preferences.lastServerHost",
+    "Preferences.lastServerName",
+    "Preferences.lastServerPort",
+    "Preferences.lastSubscription",
+)
+
+
+def happ_server_record(current, item):
+    # ID подписки не определяет сервер. Переносим только цельный выбор этого Mac.
+    if not isinstance(current, dict) or not item:
+        return None
+    record = {key: current.get(key) for key in HAPP_SERVER_KEYS}
+    if (
+        happ_subscription_id(record["Preferences.lastSubscription"]) != item
+        or not happ_subscription_id(record["Preferences.lastServer"])
+        or not re.fullmatch(r"[a-fA-F0-9-]{36}", str(record["Preferences.lastServerGuid"]))
+        or not re.fullmatch(r"[0-9]{1,5}", str(record["Preferences.lastServerPort"]))
+        or not 1 <= int(record["Preferences.lastServerPort"]) <= 65535
+    ):
+        return None
+    for value in (record["Preferences.lastServerName"], record["Preferences.lastServerHost"]):
+        if not isinstance(value, str) or not value.isprintable() or not 1 <= len(value) <= 255:
+            return None
+    return record
+
+
+def happ_servers():
+    try:
+        servers = json.loads((BASE / "happ-servers.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return servers if isinstance(servers, dict) else {}
+
+
+def remember_happ_server(current):
+    item = happ_subscription_id(current.get("Preferences.lastSubscription"))
+    record = happ_server_record(current, item)
+    if record:
+        servers = happ_servers()
+        if servers.get(item) != record:
+            servers[item] = record
+            save(BASE / "happ-servers.json", servers)
+
+
+def forget_happ_server(selection):
+    servers = happ_servers()
+    item = str(selection["Preferences.lastSubscription"])
+    if servers.get(item) == selection:
+        del servers[item]
+        save(BASE / "happ-servers.json", servers)
+
+
+def check_happ_server(selection):
+    current = validated_happ_prefs()
+    if any(str(current.get(key)) != str(selection[key]) for key in (
+        "Preferences.lastSubscription", "Preferences.lastServer", "Preferences.lastServerGuid",
+    )):
+        forget_happ_server(selection)
+        raise RuntimeError("Happ не подтвердил сервер. Выбери его в Happ и повтори запуск.")
+    return current
+
+
+def activate_happ_server(selection):
+    try:
+        port = local_happ(selection)
+    except InterruptedError:
+        raise
+    except (OSError, RuntimeError, sp.SubprocessError):
+        forget_happ_server(selection)
+        say("Не удалось подключить сохранённый сервер. При следующем выборе укажи узел в Happ.")
+        raise
+    check_happ_server(selection)
+    return port
+
+
+def confirm_happ_server(provider, selection):
+    current = check_happ_server(selection)
+    sync_happ_subscription(provider, current)
+    state = json.loads(STATE.read_text())
+    for key in HAPP_SERVER_KEYS:
+        state["keys"].pop(key, None)
+    save(STATE, state)
+
+
+def happ_connected(current):
+    return happ_running() and (socks(happ_ports(current)[0]) or happ_tun())
+
+
+def choose_happ_start(provider):
+    current = validated_happ_prefs()
+    selected = happ_subscription_id(current.get("Preferences.lastSubscription"))
+    active = happ_connected(current)
+    items = show_happ_subscriptions(current, active)
+    if active or not items:
+        sync_happ_subscription(provider, current)
+        return None
+
+    choice = select_happ_number(items)
+    checkpoint()
+    remember_happ_server(current)
+    current = validated_happ_prefs()
+    if happ_subscription_id(current.get("Preferences.lastSubscription")) != choice:
+        if happ_connected(current):
+            raise RuntimeError("Happ уже подключился к другой подписке. Повтори запуск.")
+        cached = happ_server_record(happ_servers().get(choice), choice)
+        if cached and choice != selected:
+            return cached
+        # У нового профиля нет известного узла. Сам ID не заменяет выбор сервера.
+        say(f"Выбери сервер подписки с ID {choice} в Happ. Запуск продолжится автоматически.")
+        run(["/usr/bin/open", "-b", "com.happ.www"])
+
+        previous_guid = current.get("Preferences.lastServerGuid")
+
+        def selected_in_happ():
+            nonlocal current
+            current = validated_happ_prefs()
+            return (
+                happ_subscription_id(current.get("Preferences.lastSubscription")) == choice
+                and bool(current.get("Preferences.lastServerHost"))
+                and (not previous_guid or current.get("Preferences.lastServerGuid") != previous_guid)
+            )
+
+        wait_for(selected_in_happ, 120, "Happ не подтвердил выбранную подписку.")
+    sync_happ_subscription(provider, current)
+    return None
+
+
+def sync_happ_subscription(provider, current):
+    selected = happ_subscription_id(current.get("Preferences.lastSubscription"))
+    previous = provider.get("subscription_id")
+    if selected is None:
+        if current.get("Preferences.lastSubscription") not in (None, "") or previous:
+            raise RuntimeError("Нет подтверждённого ID подписки. Выбери сервер в Happ.")
+        say("[Инфо] В Happ не выбрана подписка. Настройки сохранены без изменений.")
+        return
+    remember_happ_server(current)
+    if str(previous) == selected:
+        return
+    # settings() нормализует сети и адреса. Меняем только ID в исходном JSON.
+    raw = SETTINGS.read_bytes()
+    data = json.loads(raw)
+    stored = data["provider"]
+    if stored["type"] != "happ" or stored.get("subscription_id") != previous:
+        raise RuntimeError("Провайдер изменился во время диагностики.")
+    stored["subscription_id"] = selected
+    with tempfile.TemporaryDirectory(dir=SETTINGS.parent) as folder:
+        path = Path(folder) / "settings.json"
+        path.touch(mode=0o600)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        if SETTINGS.is_symlink() or SETTINGS.read_bytes() != raw:
+            raise RuntimeError("Файл настроек изменился во время диагностики.")
+        os.replace(path, SETTINGS)
+    provider["subscription_id"] = selected
+    say("[OK] В settings.json сохранён provider.subscription_id = " + selected)
+
+
+def running_happ_state():
+    try:
+        state = json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return None
+    if "Preferences.lastSubscription" in state["keys"]:
+        return None  # Переключение ещё не подтверждено.
+    return state
+
+
 def doctor():
     """Локальный снимок состояния. Не выводим содержимое профилей и ошибки команд."""
     failed = False
@@ -2361,19 +2801,30 @@ def doctor():
         provider = config["provider"]
         if provider["type"] == "happ":
             version = inspect(
-                happ_compatibility,
+                happ_bundle_version,
                 "Проверь версию Happ и выбранную подписку. При несовместимости используй "
                 "provider.type=socks5.",
             )
             port = None
+            current = None
             if version is not None:
+                current = inspect(
+                    validated_happ_prefs, "Проверь настройки Happ и выбранную подписку."
+                )
+            if current is not None:
                 numeric = re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){0,2}", version)
                 label = " " + version if numeric else ""
                 say("[OK] Happ" + label + " — формат настроек поддерживается.")
-                port = inspect(
-                    lambda: happ_ports(happ_selection(provider))[0],
-                    "Проверь выбранную подписку в Happ и subscription_id.",
-                )
+                show_happ_subscriptions(current)
+                if (active or STATE.exists()) and not inspect(running_happ_state, "Проверь состояние Happ."):
+                    say("[Инфо] Выбор или восстановление Happ не завершено. Настройки не изменены.")
+                else:
+                    inspect(
+                        lambda: sync_happ_subscription(provider, current),
+                        "Не удалось подтвердить или сохранить подписку. Проверь выбор в Happ "
+                        "и права на settings.json.",
+                    )
+                port = happ_ports(current)[0]
         else:
             port = provider["port"]
         if port is not None:
@@ -2500,7 +2951,12 @@ def main():
         # До запроса sudo и до остановки работающего профиля при restart.
         if provider["type"] == "happ":
             happ_compatibility()
-            happ_selection(provider)
+            if action == "check":
+                happ_selection(provider)
+            elif action == "restart":
+                value = validated_happ_prefs().get("Preferences.lastSubscription")
+                if value not in (None, "") and happ_subscription_id(value) is None:
+                    raise RuntimeError("Happ передал неизвестный формат ID подписки.")
         elif action == "restart":
             check_external_restart(provider["port"])
     if action == "restart":
@@ -2515,15 +2971,33 @@ def main():
             )
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, requested_stop)
+    restarting = False
     with (BASE / "session.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            guarded = action == "restart" and (config.get("kill_switch") or PF_STATE.exists())
+            if guarded and (not config.get("kill_switch") or not PF_STATE.exists()):
+                raise RuntimeError("Режим Kill Switch изменён. Работающий сеанс не остановлен.")
+            if action in ("start", "restart") and provider["type"] == "happ":
+                state = running_happ_state()
+                if not state:
+                    raise RuntimeError("Уже идёт запуск или проверка. Дождись завершения.")
+                if action == "start":
+                    show_happ_subscriptions(validated_happ_prefs(), active=True)
+                    say("Julis VPN уже запущен. Для перезапуска выполни julis-vpn restart.")
+                    return
+                current = validated_happ_prefs()
+                if guarded:
+                    original = state.get("subscription_id", provider.get("subscription_id"))
+                    if original and str(original) != str(current.get("Preferences.lastSubscription")):
+                        raise RuntimeError("Для смены подписки с Kill Switch сначала выполни julis-vpn stop.")
+                show_happ_subscriptions(current, active=True)
+                sync_happ_subscription(provider, current)
+                restarting = True
             if action not in ("stop", "restart"):
                 raise RuntimeError("Уже запущено. Для остановки: julis-vpn stop")
-            if action == "restart" and (config.get("kill_switch") or PF_STATE.exists()):
-                if not config.get("kill_switch") or not PF_STATE.exists():
-                    raise RuntimeError("Режим Kill Switch изменён. Работающий сеанс не остановлен.")
+            if guarded:
                 try:
                     session(False, restart_lock=lock)
                 finally:
@@ -2544,7 +3018,11 @@ def main():
         if STATE.exists():
             restore()
         try:
-            session(action == "check")
+            if provider["type"] == "happ" and action != "check" and not restarting:
+                selection = choose_happ_start(provider)
+                session(False, selection=selection)
+            else:
+                session(action == "check")
         finally:
             if PF_STATE.exists():
                 say("Kill Switch не снимался. Состояние можно проверить командой julis-vpn doctor.")
