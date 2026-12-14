@@ -18,6 +18,7 @@ import socket
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 from xml.parsers.expat import ExpatError
 
@@ -147,7 +148,7 @@ class TunnelDNSTimeout(RuntimeError):
     pass
 
 
-def verify_dns():
+def verify_dns(quiet=False):
     if not system_dns_ready():
         raise RuntimeError(f"Системный DNS macOS не переключился на {DNS_IP}.")
     try:
@@ -158,7 +159,8 @@ def verify_dns():
         raise TunnelDNSTimeout(f"DNS туннеля {DNS_IP} не ответил на запрос example.com.") from err
     if "status: NOERROR" not in reply or not re.search(r"IN\s+A\s+\d", reply):
         raise RuntimeError("DNS sing-box не вернул адрес example.com.")
-    say("Системный DNS → sing-box → DNS over HTTPS через Xray.")
+    if not quiet:
+        say("Системный DNS → sing-box → DNS over HTTPS через Xray.")
 
 
 def say(message):
@@ -1309,7 +1311,57 @@ while True:
 )
 
 
-def launch(args, privileged=False):
+class OfflineProxy:
+    """Одно уведомление за период недоступности конкретного прокси."""
+
+    def __init__(self, port):
+        self.suffix = (
+            f"using outbound/socks[private]: dial tcp 127.0.0.1:{port}: connect: connection refused"
+        ).encode()
+        self.reported = False
+
+    def message(self, line):
+        clean = re.sub(rb"\x1b\[[0-9;]*m", b"", line).rstrip()
+        if not (
+            clean.startswith(b"ERROR[")
+            and b"connection: open connection to " in clean
+            and clean.endswith(self.suffix)
+        ):
+            return line
+        if self.reported:
+            return b""
+        self.reported = True
+        return "Запрос к частной сети отклонён. Корпоративный прокси пока недоступен.\n".encode()
+
+
+def forward_tun_log(process, output):
+    # sudo может печатать приглашение без перевода строки. До запуска TUN
+    # передаём его сразу, не затрагивая отдельный канал управления помощником.
+    pending = b""
+    with process.stderr as stream:
+        while True:
+            chunk = stream.read1(8192)
+            offline = process.private_offline
+            data, pending = pending + chunk, b""
+            if chunk and offline is not None:
+                lines = data.split(b"\n")
+                pending = lines.pop()
+                data = b"".join(offline.message(line + b"\n") for line in lines)
+                if len(pending) > 65536:
+                    data += pending
+                    pending = b""
+            try:
+                if data and output is not None:
+                    output.write(data)
+                    output.flush()
+            except (OSError, ValueError):
+                # После закрытия терминала продолжаем читать до выхода помощника.
+                output = None
+            if not chunk:
+                return
+
+
+def launch(args, privileged=False, filter_private=False):
     cmd = ["/usr/bin/python3", "-I", "-S", "-c", WATCH]
     if privileged:
         cmd = ["/usr/bin/sudo", "--"] + cmd + ["--wait-for-start"]
@@ -1317,13 +1369,19 @@ def launch(args, privileged=False):
         cmd + [str(x) for x in args],
         stdin=sp.PIPE,
         stdout=sp.PIPE if privileged else None,
+        stderr=sp.PIPE if filter_private else None,
         start_new_session=not privileged,
     )
 
 
-def authorize_tun(conf):
-    process = launch([SING, "run", "-c", conf], privileged=True)
+def authorize_tun(conf, private=False):
+    process = launch([SING, "run", "-c", conf], privileged=True, filter_private=private)
     try:
+        if private:
+            process.private_offline = None
+            thread = threading.Thread(target=forward_tun_log, args=(process, sys.stderr.buffer), daemon=True)
+            thread.start()
+            process.log_thread = thread
         # Пароль читает sudo из терминала. Таймер поднятия TUN начнётся позже.
         while True:
             checkpoint()
@@ -1358,6 +1416,8 @@ def close_child(p):
     finally:
         if p.stdout is not None:
             p.stdout.close()
+        if getattr(p, "log_thread", None) is not None:
+            p.log_thread.join(timeout=1)
 
 
 class SupervisorLost(RuntimeError):
@@ -1488,11 +1548,16 @@ def network_snapshot():
             input=f"show State:/Network/Interface/{interface}/AirPort\n",
         )
         wifi = re.findall(r"^\s*(ProfileID|SSID)\s*:\s*(.+)$", state.stdout, re.M)
-        # Метка меняется и при повторном подключении к той же точке после сна.
+        # macOS обновляет метку и при поиске сетей без разрыва Wi-Fi.
         joined = re.findall(r"^\s*AutoJoinTimestamp\s*:\s*(.+)$", state.stdout, re.M)
         return interface, gateway, address, hash(tuple(sorted(wifi))), hash(tuple(joined))
     except (RuntimeError, OSError, sp.SubprocessError):
         return None
+
+
+def same_network(first, second):
+    # Последнее поле — служебная метка AutoJoin, а не идентификатор сети.
+    return first is not None and second is not None and first[:-1] == second[:-1]
 
 
 def stable_network(process):
@@ -1504,7 +1569,7 @@ def stable_network(process):
             raise SupervisorLost("Завершился помощник TUN.")
         current = network_snapshot()
         # Пять одинаковых снимков с промежутком в секунду дают минимум 4 с стабильности.
-        consecutive = consecutive + 1 if current == previous else 1
+        consecutive = consecutive + 1 if same_network(current, previous) else 1
         if current is not None and consecutive >= 5:
             return current
         previous = current
@@ -1515,7 +1580,7 @@ class ExitProbeFailed(RuntimeError):
     """Запросы к проверочным сайтам не вернули IP."""
 
 
-def trace(expected_ip, port=None, process=None, timeout=32):
+def trace(expected_ip, port=None, process=None, timeout=32, quiet=False):
     domains = (
         ("www.cloudflare.com", "cloudflare.com")
         if port is None
@@ -1562,7 +1627,7 @@ def trace(expected_ip, port=None, process=None, timeout=32):
             if result.returncode
             else f"{domain}: нет IP в ответе"
         )
-        if attempt == 0:
+        if attempt == 0 and not quiet:
             say("Ожидаю соединение через выходной сервер…")
         attempt += 1
         time.sleep(0.7)
@@ -1728,17 +1793,32 @@ def monitor(folder, port, password, rules_path, main_tun, xray, config, network,
                 last_check = now
                 wake = marker
                 current = network_snapshot()
-                resumed = current is None or current != network or woke
+                resumed = woke or not same_network(current, network)
+                if not resumed and current != network:
+                    # Один AutoJoin не доказывает разрыв. Проверяем короткое
+                    # переподключение между опросами без остановки частного прокси.
+                    try:
+                        verify_routes(config)
+                        verify_dns(quiet=True)
+                        trace(config["expected_ip"], process=main_tun, timeout=4, quiet=True)
+                    except (InterruptedError, SupervisorLost):
+                        raise
+                    except (OSError, RuntimeError, sp.SubprocessError) as err:
+                        say(f"Проверка туннеля после AutoJoin не прошла ({err}).")
+                        resumed = True
+                    else:
+                        network = current
+                        last_check = time.time()
                 if resumed:
-                    say("Сеть изменилась или Mac проснулся. Жду устойчивое подключение…")
+                    say("Жду устойчивое подключение к сети…")
                     current = stable_network(main_tun)
-                    # При новой метке AutoJoin достаточно проверить работающий туннель.
-                    if current[:-1] != network[:-1]:
+                    if not same_network(current, network):
                         main_tun.stable_snapshot = current
                         return "Изменилось подключение к сети"
                     if config.get("kill_switch"):
                         # После сна заново подтверждаем интерфейс до расширения разрешений PF.
                         if relay is not None:
+                            main_tun.private_offline = OfflineProxy(port)
                             close_child(relay)
                             active = relay = active_connection = None
                             sync_guard(main_tun, folder, [main_tun.guard_tun])
@@ -1753,9 +1833,10 @@ def monitor(folder, port, password, rules_path, main_tun, xray, config, network,
                 if relay is not None and (
                     connection != active_connection or relay.poll() is not None
                 ):
+                    main_tun.private_offline = OfflineProxy(port)
                     close_child(relay)
                     active = relay = active_connection = None
-                    say("Корпоративный VPN отключён. Основной туннель работает.")
+                    say("Корпоративный прокси недоступен. Основной туннель работает.")
                 if config.get("kill_switch"):
                     # До подтверждения SOA разрешаем только запрос к настроенному DNS.
                     tunnels = [main_tun.guard_tun] + ([active] if active else [])
@@ -1775,6 +1856,7 @@ def monitor(folder, port, password, rules_path, main_tun, xray, config, network,
                         check_private_dns = True
                     elif candidate and not active and corp_dns_ok(candidate, private):
                         relay = start_private_proxy(folder, port, password, candidate, private)
+                        main_tun.private_offline = None
                         active = candidate
                         active_connection = connection
                         check_private_dns = not config.get("kill_switch")
@@ -1792,6 +1874,7 @@ def monitor(folder, port, password, rules_path, main_tun, xray, config, network,
                     raise
                 except (OSError, ValueError, RuntimeError, sp.SubprocessError) as err:
                     if relay is not None:
+                        main_tun.private_offline = OfflineProxy(port)
                         close_child(relay)
                     active = relay = active_connection = None
                     say(f"Корпоративная сеть пока недоступна. Основной туннель работает. {err}")
@@ -1904,7 +1987,7 @@ def verify_dns_with_retries(process):
             delay(attempt + 1)
 
 
-def verify_tunnel(process, config, timeout=32):
+def verify_routes(config):
     tun_if = route_if(DNS_IP)
     if not tun_if.startswith("utun"):
         raise RuntimeError("Не найден интерфейс sing-box для DNS.")
@@ -1918,6 +2001,10 @@ def verify_tunnel(process, config, timeout=32):
             raise RuntimeError(
                 f"Маршрут к {address}: {actual or 'отсутствует'}. Ожидался {tun_if}."
             )
+
+
+def verify_tunnel(process, config, timeout=32):
+    verify_routes(config)
     verify_dns_with_retries(process)
     trace(config["expected_ip"], process=process, timeout=timeout)
 
@@ -2142,7 +2229,7 @@ def run_session(folder, config, supervisor, previous=None, selection=None):
             stable = getattr(supervisor, "stable_snapshot", None)
             if stable is not None:
                 supervisor.stable_snapshot = None
-            if stable is None or stable != network_snapshot():
+            if stable is None or not same_network(stable, network_snapshot()):
                 stable_network(supervisor)
         with ExitStack() as cycle:
             try:
@@ -2200,6 +2287,8 @@ def run_session(folder, config, supervisor, previous=None, selection=None):
                 monitor_options = {}
                 private = config.get("private_network")
                 private_status = ""
+                if private:
+                    supervisor.private_offline = OfflineProxy(private_port)
                 if guarded:
                     supervisor.guard_folder = folder
                     sync_guard(supervisor, folder, [])
@@ -2216,6 +2305,7 @@ def run_session(folder, config, supervisor, previous=None, selection=None):
                     if private:
                         relay, connection = prepare_private_proxy(folder, private_port, password, private)
                         if relay is not None:
+                            supervisor.private_offline = None
                             cycle.callback(close_running_relay, relay)
                             monitor_options["initial"] = (relay, connection)
                             say("Корпоративный прокси готов через " + connection[0] + ".")
@@ -2233,7 +2323,14 @@ def run_session(folder, config, supervisor, previous=None, selection=None):
                         )
                         start_tun(supervisor, config)
                     if private:
-                        if relay is not None and relay.poll() is None and private_dns_ready(private):
+                        if relay is None:
+                            private_status = " Корпоративный прокси недоступен. Жду подключения частной сети."
+                        elif relay.poll() is not None:
+                            supervisor.private_offline = OfflineProxy(private_port)
+                            monitor_options.pop("initial")
+                            close_child(relay)
+                            private_status = " Корпоративный прокси завершился. Повторю подключение."
+                        elif private_dns_ready(private):
                             private_status = " Корпоративный DNS через туннель проверен."
                         else:
                             monitor_options["check_private_dns"] = True
@@ -2398,7 +2495,7 @@ def session(check_only, restart_lock=None, selection=None):
             (folder / "handoff-ready").touch()
             if restart_lock is None and "172.16.0.1 -->" in output(["/sbin/ifconfig"]):
                 raise RuntimeError("Адрес TUN занят. Останови прежний sing-box перед запуском.")
-            supervisor = authorize_tun(folder / "sing-box.json")
+            supervisor = authorize_tun(folder / "sing-box.json", bool(config.get("private_network")))
             cleanup.callback(close_supervisor, supervisor, config.get("kill_switch", False))
         previous = None
         if restart_lock is not None:

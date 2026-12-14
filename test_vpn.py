@@ -1,6 +1,7 @@
 """Локальные проверки без изменения сети и без пользовательских конфигов."""
 
 from pathlib import Path
+import io
 import json
 import runpy
 import subprocess
@@ -780,7 +781,7 @@ class RoutingTests(unittest.TestCase):
                 self.vpn["monitor"](None, 0, "", None, "helper", xray, {}, "wifi")
             checks.assert_called_once_with("helper", {}, timeout=10)
 
-    def test_same_wifi_rejoined_checks_once_and_updates_timestamp(self):
+    def test_autojoin_only_probes_once_without_announcing_recovery(self):
         self.vpn.update(uplink_details=lambda: ("en0", "192.0.2.1", "192.0.2.8"))
         with patch(
             "subprocess.run",
@@ -797,15 +798,47 @@ class RoutingTests(unittest.TestCase):
             say=Mock(),
             tun_reply=Mock(return_value=None),
             network_snapshot=lambda: new,
-            stable_network=lambda p: new,
+            stable_network=Mock(side_effect=AssertionError("unexpected recovery")),
             wake_marker=lambda: 1,
             system_dns_ready=lambda: True,
-            verify_tunnel=checks,
+            verify_routes=checks.routes, verify_dns=checks.dns, trace=checks.trace,
         )
+        config = {"expected_ip": "192.0.2.4"}
         with patch("time.monotonic", side_effect=[0, 0, 4, 4]), patch("time.sleep"):
-            reason = self.vpn["monitor"](None, 0, "", None, "helper", xray, {}, old)
+            reason = self.vpn["monitor"](None, 0, "", None, "helper", xray, config, old)
         self.assertIn("Xray", reason)
-        checks.assert_called_once_with("helper", {}, timeout=10)
+        self.vpn["say"].assert_not_called()
+        self.assertEqual(checks.mock_calls, [
+            call.routes(config), call.dns(quiet=True),
+            call.trace("192.0.2.4", process="helper", timeout=4, quiet=True),
+        ])
+
+    def test_autojoin_failed_probe_confirms_failure_and_preserves_cancellation(self):
+        old, new = ("wifi", 1), ("wifi", 2)
+        for error in (RuntimeError("DNS"), InterruptedError(), self.vpn["SupervisorLost"]()):
+            xray = Mock()
+            xray.poll.return_value = None
+            self.vpn.update(
+                checkpoint=Mock(), say=Mock(), tun_reply=lambda p: None,
+                network_snapshot=lambda: new, stable_network=Mock(return_value=new),
+                wake_marker=lambda: 1, verify_routes=Mock(), verify_dns=Mock(side_effect=error),
+                verify_tunnel=Mock(side_effect=RuntimeError("DNS повторно")),
+            )
+            args = (None, 0, "", None, "helper", xray, {}, old)
+            if type(error) is RuntimeError:
+                self.assertIn("DNS повторно", self.vpn["monitor"](*args))
+                self.vpn["stable_network"].assert_called_once()
+            else:
+                with self.assertRaises(type(error)):
+                    self.vpn["monitor"](*args)
+                self.vpn["stable_network"].assert_not_called()
+
+    def test_autojoin_does_not_reset_stability_counter(self):
+        helper = Mock()
+        helper.poll.return_value = None
+        self.vpn.update(checkpoint=Mock(), delay=Mock(),
+                        network_snapshot=Mock(side_effect=[("wifi", i) for i in range(5)]))
+        self.assertEqual(self.vpn["stable_network"](helper), ("wifi", 4))
 
     def test_change_with_identical_ipv4_waits_for_stable_new_wifi(self):
         self.vpn.update(uplink_details=lambda: ("en0", "192.0.2.1", "192.0.2.8"))
@@ -964,10 +997,11 @@ class RoutingTests(unittest.TestCase):
         config = {"provider": {"type": "happ"}, "expected_ip": "192.0.2.4",
                   "private_network": {"domains": ["office.example.org"]}, "kill_switch": False}
         relay = Mock()
-        relay.poll.return_value = None
-        for ready in (True, False):
+        for ready, exited in ((True, False), (False, False), (None, False), (None, True)):
+            relay.poll.return_value = 1 if exited else None
             events = Mock()
-            events.prepare.return_value = (relay, ("utun4", "10.0.0.1"))
+            events.prepare.return_value = ((relay, ("utun4", "10.0.0.1"))
+                                           if ready is not None or exited else (None, None))
             events.dns.return_value = ready
             events.monitor.side_effect = InterruptedError()
             self.vpn.update(
@@ -978,10 +1012,22 @@ class RoutingTests(unittest.TestCase):
                 private_dns_ready=events.dns, say=events.say, monitor=events.monitor,
                 close_child=events.close,
             )
+            helper = Mock()
             with tempfile.TemporaryDirectory() as name, self.assertRaises(InterruptedError):
-                self.vpn["run_session"](Path(name), config, Mock())
+                self.vpn["run_session"](Path(name), config, helper)
             calls = [c[0] for c in events.mock_calls]
             self.assertLess(calls.index("prepare"), calls.index("tun"))
+            if ready is None:
+                self.assertIsInstance(helper.private_offline, self.vpn["OfflineProxy"])
+                self.assertNotIn("initial", events.monitor.call_args.kwargs)
+                self.assertIn("прокси завершился" if exited else "Жду подключения частной сети",
+                              events.say.call_args.args[0])
+                if exited:
+                    self.assertEqual(events.close.call_args_list.count(call(relay)), 1)
+                self.assertNotIn("не подтверждён", events.say.call_args.args[0])
+                events.dns.assert_not_called()
+                continue
+            self.assertIsNone(helper.private_offline)
             self.assertLess(calls.index("tun"), calls.index("dns"))
             self.assertIn(call.close(relay), events.mock_calls)
             self.assertEqual("пока не подтверждён" in events.say.call_args.args[0], not ready)
@@ -1054,7 +1100,7 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(events.mock_calls, probe + pause + probe + (pause if last else []))
 
     def test_guarded_recovery_checks_exit_before_starting_tun(self):
-        helper, xray, events = Mock(), Mock(), Mock()
+        helper, xray, events = Mock(stable_snapshot=None), Mock(), Mock()
         xray.poll.return_value = None
         events.socks.return_value = True
         events.trace.side_effect = [None, None, RuntimeError("Выходной IP не подтверждён"), None, None]
@@ -1122,7 +1168,7 @@ class RoutingTests(unittest.TestCase):
         )
 
     def test_guarded_retries_keep_provider_peers_separate_from_private_gateways(self):
-        helper, xray = Mock(), Mock()
+        helper, xray = Mock(stable_snapshot=None), Mock()
         xray.poll.return_value = None
         failure = self.vpn["ExitProbeFailed"]("curl 35")
         first = {"1.1.1.1", "9.9.9.9"}
@@ -1451,6 +1497,55 @@ class PrivateNetworkTests(unittest.TestCase):
         self.vpn = runpy.run_path(str(SOURCE))["main"].__globals__
         self.vpn["physical_uplink"] = lambda: "en0"
 
+    def test_only_offline_local_private_refusals_are_combined(self):
+        refused = (b"\x1b[31mERROR\x1b[0m[0604] connection: open connection to 10.0.2.3:853 "
+                   b"using outbound/socks[private]: dial tcp 127.0.0.1:55179: connect: connection refused\n")
+        others = (refused.replace(b"[private]", b"[proxy]") + refused.replace(b"55179", b"55180")
+                  + refused.replace(b"ERROR", b"FATAL")
+                  + refused.replace(b"refused", b"reset") + b"FATAL diagnostic\n")
+        process, output = Mock(), io.BytesIO()
+        first = self.vpn["OfflineProxy"](55179)
+        second = self.vpn["OfflineProxy"](55179)
+        process.stderr = io.BytesIO()
+        chunks = iter([(None, b"Password: "), (first, refused[:42]),
+                       (first, refused[42:] + refused + others), (None, refused),
+                       (second, refused + b"end"), (second, b"")])
+
+        def read(size):
+            process.private_offline, chunk = next(chunks)
+            return chunk
+
+        process.stderr.read1 = read
+        self.vpn["forward_tun_log"](process, output)
+        notice = "Запрос к частной сети отклонён. Корпоративный прокси пока недоступен.\n".encode()
+        self.assertEqual(output.getvalue(), b"Password: " + notice + others + refused + notice + b"end")
+
+    def test_log_reader_drains_child_output_without_blocking_control_pipe(self):
+        # Вместо sudo и sing-box обычный дочерний Python с теми же двумя каналами.
+        script = (
+            "import os; os.write(1,b'R'); os.read(0,1); "
+            "os.write(2,b'ERROR[0001] connection: open connection to 10.0.2.3:853 "
+            "using outbound/socks[private]: dial tcp 127.0.0.1:55179: connect: connection refused\\n'*2000); "
+            "os.write(1,b'P'); os.read(0,1); os.write(2,b'last message')"
+        )
+        child = subprocess.Popen(
+            ["/usr/bin/python3", "-I", "-S", "-c", script],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.vpn.update(launch=Mock(return_value=child), checkpoint=Mock())
+        output = io.BytesIO()
+        with patch("sys.stderr", Mock(buffer=output)):
+            helper = self.vpn["authorize_tun"]("unused", private=True)
+            try:
+                helper.private_offline = self.vpn["OfflineProxy"](55179)
+                self.vpn["tun_command"](helper, b"S")
+                self.assertEqual(self.vpn["tun_reply"](helper, 4), b"P")
+            finally:
+                self.vpn["close_child"](helper)
+        self.assertFalse(helper.log_thread.is_alive())
+        self.assertEqual(output.getvalue().decode().count("Корпоративный прокси"), 1)
+        self.assertTrue(output.getvalue().endswith(b"last message"))
+
     def settings(self, **fields):
         config = {
             "expected_ip": "192.0.2.10",
@@ -1771,7 +1866,7 @@ class GuardTests(unittest.TestCase):
             self.vpn["sync_guard"](helper, self.folder, [])
         self.assertFalse((self.folder / "guard-checked").exists())
 
-    def private_interface_cycle(self, dns_ok, second=None, woke=False):
+    def private_interface_cycle(self, dns_ok, second=None, woke=False, autojoin=False):
         helper = Mock(guard_tun="utun1", guard_tunnels=["utun1"], guard_probe=None)
         xray = Mock()
         xray.poll.side_effect = [None, None, 1]
@@ -1789,9 +1884,10 @@ class GuardTests(unittest.TestCase):
             checkpoint=Mock(),
             tun_reply=lambda p: None,
             wake_marker=Mock(side_effect=[1, 1, 2 if woke else 1]),
-            stable_network=lambda process: "wifi",
+            stable_network=lambda process: ("wifi", 2),
             verify_tunnel=Mock(),
-            network_snapshot=lambda: "wifi",
+            network_snapshot=Mock(side_effect=[("wifi", 1), ("wifi", 2 if autojoin else 1)]),
+            verify_routes=Mock(), verify_dns=Mock(), trace=Mock(),
             system_dns_ready=lambda: True,
             private_connection=Mock(side_effect=[("utun3", "10.0.0.4"), second]),
             corp_dns_ok=Mock(return_value=dns_ok),
@@ -1804,13 +1900,26 @@ class GuardTests(unittest.TestCase):
             say=Mock(),
             sync_guard=sync,
         )
-        config = {"kill_switch": True, "private_network": {"dns": "10.0.0.2"}}
+        config = {"kill_switch": True, "private_network": {"dns": "10.0.0.2"}, "expected_ip": "192.0.2.4"}
         with (
             patch("time.monotonic", return_value=0) as clock,
             patch("time.sleep", side_effect=lambda _: setattr(clock, "return_value", 5)),
         ):
-            self.vpn["monitor"](self.folder, 1, "", rules, helper, xray, config, "wifi")
+            self.vpn["monitor"](self.folder, 1, "", rules, helper, xray, config, ("wifi", 1))
+        if dns_ok and second:
+            self.assertIsNone(helper.private_offline)
+        elif dns_ok:
+            self.assertIsInstance(helper.private_offline, self.vpn["OfflineProxy"])
         return seen, relay
+
+    def test_autojoin_keeps_confirmed_private_proxy_and_guard(self):
+        seen, relay = self.private_interface_cycle(True, ("utun3", "10.0.0.4"), autojoin=True)
+        self.assertEqual(seen, [(["utun1"], ("utun3", "10.0.0.2")), (["utun1", "utun3"], None)])
+        self.vpn["launch"].assert_called_once()
+        self.vpn["corp_dns_ok"].assert_called_once()
+        self.vpn["verify_tunnel"].assert_not_called()
+        self.vpn["trace"].assert_called_once()
+        self.vpn["close_child"].assert_called_once_with(relay)  # Выход из monitor.
 
     def test_wake_without_guard_revalidates_before_main_check(self):
         old = ("utun4", "10.1.0.2")
